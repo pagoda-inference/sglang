@@ -95,6 +95,33 @@ def _real_kv_hash_modes():
     return list(RealKvHashMode)
 
 
+CROSS_MACHINE_CP_ERROR = (
+    "Context parallel only supports single machine (tp_size <= 8) by default. "
+    "Cross-machine CP has precision issues. Set SGLANG_ALLOW_CROSS_MACHINE_CP=1 "
+    "to run experimental cross-machine CP."
+)
+
+
+def validate_cross_machine_context_parallel(
+    tp_size: int,
+    *,
+    context: str,
+) -> None:
+    """Gate experimental cross-machine context parallelism behind an env var."""
+    if tp_size <= 8:
+        return
+
+    if not envs.SGLANG_ALLOW_CROSS_MACHINE_CP.get():
+        raise ValueError(CROSS_MACHINE_CP_ERROR)
+
+    logger.warning(
+        "Experimental cross-machine context parallelism is enabled for %s: "
+        "tp_size=%s, SGLANG_ALLOW_CROSS_MACHINE_CP=1. Precision is not guaranteed.",
+        context,
+        tp_size,
+    )
+
+
 # Compatibility re-exports for callers importing through server_args.
 from sglang.srt.arg_groups.arg_utils import NS, A, Arg  # noqa: F401
 from sglang.srt.arg_groups.argparse_actions import LoRAPathAction  # noqa: F401
