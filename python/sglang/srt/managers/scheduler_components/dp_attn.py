@@ -565,7 +565,10 @@ def prepare_mlp_sync_batch_raw(
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
         local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
     )
-    can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
+    can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch) and not (
+        local_batch is not None
+        and getattr(local_batch, "force_disable_draft_cuda_graph", False)
+    )
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
     full_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
     coordinated_prefill = breakable_prefill or full_prefill

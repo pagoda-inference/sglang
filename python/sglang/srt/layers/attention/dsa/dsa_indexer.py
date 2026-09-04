@@ -179,6 +179,20 @@ if _is_cuda or _is_hip:
         scale_head_gate_graph,
     )
 
+
+def _make_eager_idle_topk_result(
+    x: torch.Tensor, index_topk: int, return_indices: bool
+) -> Optional[torch.Tensor]:
+    if not return_indices:
+        return None
+    return torch.full(
+        (x.shape[0], index_topk),
+        -1,
+        dtype=torch.int32,
+        device=x.device,
+    )
+
+
 if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
         fused_k_indexer_norm_rope,
@@ -307,10 +321,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.is_neox_style = is_neox_style
         self.block_size = block_size
         self.scale_fmt = scale_fmt
+        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
         self.use_dsa_indexer_fusion = (
             _is_cuda
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
             and not is_neox_style
+            and not self.dsa_enable_prefill_cp
         )
         index_k_uses_rmsnorm = (
             config is not None
@@ -330,7 +346,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and aiter_fused_fp8_writer_available()
         )
         self.alt_stream = alt_stream
-        self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
+        if self.dsa_enable_prefill_cp:
+            self.cp_size = get_parallel().attn_cp_size
+        else:
+            self.cp_size = None
         if _is_cuda:
             self.sm_count = resolve_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)

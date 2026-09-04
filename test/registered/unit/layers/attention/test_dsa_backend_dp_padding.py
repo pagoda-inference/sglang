@@ -4,13 +4,17 @@ from unittest.mock import patch
 
 import torch
 
+<<<<<<< HEAD
 from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+=======
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     _restore_trtllm_decode_dp_padding,
     _trim_trtllm_decode_dp_padding,
 )
+<<<<<<< HEAD
 from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -41,10 +45,22 @@ class TestDSABackendDPPadding(CustomTestCase):
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)
         topk_indices = torch.arange(8 * 4, dtype=torch.int32).view(8, 4)
+=======
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class TestDSABackendDPPadding(unittest.TestCase):
+    def test_trim_and_restore_eager_decode_dp_padding(self):
+        q_all = torch.arange(4 * 2 * 3).view(4, 2, 3)
+        topk_indices = torch.arange(4 * 8, dtype=torch.int32).view(4, 8)
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
 
         real_q, real_topk, num_padding_rows = _trim_trtllm_decode_dp_padding(
             q_all,
             topk_indices,
+<<<<<<< HEAD
             real_batch_size=6,
         )
 
@@ -152,6 +168,38 @@ class TestDSABackendDPPadding(CustomTestCase):
         torch.testing.assert_close(output[:real_rows], values[0])
         self.assertTrue(torch.all(output[real_rows:] == 0))
         self.assertEqual(batch.out_cache_loc.shape[0], rows)
+=======
+            real_batch_size=2,
+        )
+
+        self.assertTrue(torch.equal(real_q, q_all[:2]))
+        self.assertTrue(torch.equal(real_topk, topk_indices[:2]))
+        self.assertEqual(num_padding_rows, 2)
+
+        real_output = torch.ones((2, 1, 2, 5), dtype=torch.bfloat16)
+        output = _restore_trtllm_decode_dp_padding(real_output, num_padding_rows)
+        self.assertEqual(output.shape, (4, 1, 2, 5))
+        self.assertTrue(torch.equal(output[:2], real_output))
+        self.assertTrue(torch.all(output[2:] == 0))
+
+    def test_no_padding_keeps_existing_tensors(self):
+        q_all = torch.empty((2, 2, 3))
+        topk_indices = torch.empty((2, 8), dtype=torch.int32)
+
+        real_q, real_topk, num_padding_rows = _trim_trtllm_decode_dp_padding(
+            q_all,
+            topk_indices,
+            real_batch_size=2,
+        )
+
+        self.assertIs(real_q, q_all)
+        self.assertIs(real_topk, topk_indices)
+        self.assertEqual(num_padding_rows, 0)
+        self.assertIs(
+            _restore_trtllm_decode_dp_padding(real_q, num_padding_rows),
+            real_q,
+        )
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
 
     def test_rejects_metadata_larger_than_physical_batch(self):
         with self.assertRaisesRegex(
@@ -164,12 +212,15 @@ class TestDSABackendDPPadding(CustomTestCase):
             )
 
     def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
+<<<<<<< HEAD
         self._check_trtllm_padding(is_prefill=False)
 
     def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
         self._check_trtllm_padding(is_prefill=True)
 
     def _check_trtllm_padding(self, *, is_prefill):
+=======
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
         metadata = SimpleNamespace(
             cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
             page_table_1=torch.zeros((2, 12), dtype=torch.int32),
@@ -181,7 +232,11 @@ class TestDSABackendDPPadding(CustomTestCase):
             token_to_kv_pool=SimpleNamespace(
                 get_key_buffer=lambda _layer_id: torch.zeros((24, 3))
             ),
+<<<<<<< HEAD
             physical_page_size=1,
+=======
+            real_page_size=1,
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
             kv_cache_dim=3,
             use_fused_topk=False,
             qk_nope_head_dim=2,
@@ -192,18 +247,24 @@ class TestDSABackendDPPadding(CustomTestCase):
             _multi_ctas_kv_counter_buffer=None,
             device="cpu",
             num_q_heads=2,
+<<<<<<< HEAD
             num_dcp_q_heads=2,
             dcp_size=1,
+=======
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
         )
         backend._pad_topk_indices = MethodType(
             DeepseekSparseAttnBackend._pad_topk_indices, backend
         )
+<<<<<<< HEAD
         backend._pad_trtllm_sparse_page_table = MethodType(
             DeepseekSparseAttnBackend._pad_trtllm_sparse_page_table, backend
         )
         backend._multi_ctas_kv_counter_for = MethodType(
             DeepseekSparseAttnBackend._multi_ctas_kv_counter_for, backend
         )
+=======
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
 
         layer = SimpleNamespace(
             layer_id=0,
@@ -215,6 +276,7 @@ class TestDSABackendDPPadding(CustomTestCase):
         forward_batch = SimpleNamespace()
         q = torch.arange(4 * 2 * 3, dtype=torch.float32).view(4, 2, 3)
         topk_indices = torch.arange(4 * 2, dtype=torch.int32).view(4, 2)
+<<<<<<< HEAD
         if is_prefill:
             # The CP graph bridge has removed padded Q rows; metadata was
             # planned for the physical shard before entering the eager break.
@@ -225,6 +287,8 @@ class TestDSABackendDPPadding(CustomTestCase):
             )
             backend.use_fused_topk = True
             backend._get_fused_topk_page_table = lambda indices: indices
+=======
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
 
         flashinfer = ModuleType("flashinfer")
         flashinfer_decode = ModuleType("flashinfer.decode")
@@ -274,12 +338,19 @@ class TestDSABackendDPPadding(CustomTestCase):
                 seq_lens=metadata.cache_seqlens_int32,
                 save_kv_cache=False,
                 topk_indices=topk_indices,
+<<<<<<< HEAD
                 is_prefill=is_prefill,
             )
 
         self.assertEqual(captured["query"].shape, (2, 1, 2, 3))
         self.assertEqual(captured["seq_lens"].tolist(), [8, 12])
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
+=======
+            )
+
+        self.assertEqual(captured["query"].shape, (2, 1, 2, 3))
+        self.assertEqual(output.shape, (4, 1, 2, 2))
+>>>>>>> 8082b6786d (Port EAGLE MTP DP attention fixes)
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
 

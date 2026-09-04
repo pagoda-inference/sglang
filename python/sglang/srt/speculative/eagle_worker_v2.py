@@ -174,6 +174,31 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+def _slice_draft_output_to_local_tokens(
+    next_token_logits: torch.Tensor,
+    hidden_states: Optional[torch.Tensor],
+    positions: torch.Tensor,
+    num_local_tokens: int,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """Discard DP-attention padding rows before eager draft postprocessing."""
+    for name, tensor in (
+        ("next_token_logits", next_token_logits),
+        ("hidden_states", hidden_states),
+        ("positions", positions),
+    ):
+        if tensor is not None and tensor.shape[0] < num_local_tokens:
+            raise RuntimeError(
+                f"EAGLE draft {name} has {tensor.shape[0]} rows, "
+                f"but {num_local_tokens} local tokens need postprocessing"
+            )
+
+    return (
+        next_token_logits[:num_local_tokens],
+        hidden_states[:num_local_tokens] if hidden_states is not None else None,
+        positions[:num_local_tokens],
+    )
+
+
 class EagleDraftWorker(EagleDraftWorkerBase):
     def __init__(
         self,
@@ -819,6 +844,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 if i == self.speculative_num_steps - 1:
                     break
 
+                num_local_tokens = input_ids.shape[0]
                 forward_batch.input_ids = input_ids
                 # Qwen3-MoE MTP uses a fused RoPE + KV-store path whose cache_loc
                 # argument must be contiguous.
@@ -847,15 +873,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits_output = self.draft_runner.forward(
                         forward_batch
                     ).logits_output
-                maybe_detect_nan(
-                    logits_output.next_token_logits, f"draft_forward step {i}"
+                next_token_logits, next_hidden_states, local_positions = (
+                    _slice_draft_output_to_local_tokens(
+                        logits_output.next_token_logits,
+                        logits_output.hidden_states,
+                        forward_batch.positions,
+                        num_local_tokens,
+                    )
                 )
-                maybe_detect_inf(
-                    logits_output.next_token_logits, f"draft_forward step {i}"
-                )
+                maybe_detect_nan(next_token_logits, f"draft_forward step {i}")
+                maybe_detect_inf(next_token_logits, f"draft_forward step {i}")
                 if needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
-                        logits_output.next_token_logits,
+                        next_token_logits,
                         forward_batch.sampling_info.temperatures,
                         forward_batch.sampling_info.top_ks,
                         sampling_seed=forward_batch.sampling_info.sampling_seed,
@@ -863,40 +893,40 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         draft_step=i + 1,
                     )
                     draft_probs_list.append(probs)
-                    forward_batch.positions.add_(1)
+                    local_positions.add_(1)
                 elif self.topk == 1:
                     if _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
-                            logits_output.next_token_logits,
-                            forward_batch.positions,
+                            next_token_logits,
+                            local_positions,
                             draft_tokens_topk1,
                             i + 1,
                         )
                     else:
                         topk_index = torch.argmax(
-                            logits_output.next_token_logits, dim=-1, keepdim=True
+                            next_token_logits, dim=-1, keepdim=True
                         )
                         topk_p = torch.ones_like(topk_index, dtype=torch.float32)
-                        forward_batch.positions.add_(1)
+                        local_positions.add_(1)
                 else:
                     probs = renorm_draft_probs(
-                        logits_output.next_token_logits,
+                        next_token_logits,
                         forward_batch.sampling_info,
                         needs_draft_probs,
                     )
                     topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
-                    forward_batch.positions.add_(1)
+                    local_positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    next_token_logits.shape[-1],
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={next_token_logits.shape[-1]}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
-                hidden_states = logits_output.hidden_states
+                hidden_states = next_hidden_states
 
         draft_probs = (
             torch.stack(draft_probs_list, dim=1) if needs_draft_probs else None
@@ -1370,6 +1400,20 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._draft_worker is None:
             return self._target_worker.model_runner
         return self._draft_worker.draft_runner
+
+    def requires_dp_attention_eager_forward(self, batch: ScheduleBatch) -> bool:
+        if not self._draft_worker.seed_dsa_topk_from_draft_extend:
+            return False
+
+        draft_input = batch.spec_info
+        if draft_input is None:
+            return False
+
+        if getattr(draft_input, "future_indices", None) is not None:
+            has_seed = getattr(draft_input, "future_dsa_topk_indices_available", False)
+        else:
+            has_seed = getattr(draft_input, "dsa_topk_indices", None) is not None
+        return not has_seed
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
