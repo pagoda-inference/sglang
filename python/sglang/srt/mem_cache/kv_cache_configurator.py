@@ -306,6 +306,7 @@ class _PoolSizes(msgspec.Struct, frozen=True, kw_only=True):
     max_running_requests: int
     full_max_total_num_tokens: Optional[int]
     swa_max_total_num_tokens: Optional[int]
+    hisparse_device_num_tokens: Optional[int]
     c4_max_total_num_tokens: int
     c128_max_total_num_tokens: int
     c4_state_pool_size: int
@@ -357,6 +358,7 @@ class KVCacheConfigurator:
     kv_shard_group: Optional[GroupCoordinator] = field(init=False)
     is_hybrid_swa_mtp_draft: bool = field(init=False)
     draft_swa_full_capacity: bool = field(init=False)
+    use_hisparse_memory_config: bool = field(init=False, default=False)
 
     @property
     def draft_attn_tp_size(self) -> int:
@@ -384,6 +386,12 @@ class KVCacheConfigurator:
         self.is_hybrid_swa_mtp_draft = self.layer_info.is_hybrid_swa_mtp_draft
         self.draft_swa_full_capacity = self.is_hybrid_swa_mtp_draft and bool(
             self.layer_info.swa_attention_layer_ids
+        )
+        self.use_hisparse_memory_config = (
+            self.server_args.enable_hisparse
+            and self.use_mla_backend
+            and not self.is_draft_worker
+            and get_disagg().disaggregation_mode == "decode"
         )
 
     def hybrid_swa_token_capacity(
@@ -533,6 +541,7 @@ class KVCacheConfigurator:
         if self.is_hybrid_swa:
             full_max_total_num_tokens = config.full_max_total_num_tokens
             swa_max_total_num_tokens = config.swa_max_total_num_tokens
+        hisparse_device_num_tokens = config.hisparse_device_num_tokens
 
         # Draft pools are replicated, not DCP-sharded, yet consume the shared
         # allocator's virtual locs in [0, max_total * dcp_size) untranslated.
@@ -569,6 +578,7 @@ class KVCacheConfigurator:
             max_running_requests=max_running_requests,
             full_max_total_num_tokens=full_max_total_num_tokens,
             swa_max_total_num_tokens=swa_max_total_num_tokens,
+            hisparse_device_num_tokens=hisparse_device_num_tokens,
             # The target's byte envelope excludes the separate draft allocation.
             unified_memory_pool_bytes=(
                 None if self.is_draft_worker else config.unified_memory_pool_bytes
@@ -1868,6 +1878,7 @@ class KVCacheConfigurator:
                 max_total_num_tokens=sizes.max_total_num_tokens,
                 max_running_requests=req_to_token_pool.req_to_token.shape[0],
                 dsa_pool_class=dsa_pool_class,
+                hisparse_device_num_tokens=sizes.hisparse_device_num_tokens,
             )
         elif self.use_mla_backend and not self.mambaish_config:
             assert not is_dsa_model
@@ -2323,6 +2334,7 @@ class KVCacheConfigurator:
         max_total_num_tokens: int,
         max_running_requests: int,
         dsa_pool_class: type,
+        hisparse_device_num_tokens: Optional[int],
     ) -> KVCache:
         from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
 
@@ -2331,6 +2343,7 @@ class KVCacheConfigurator:
             dsa_cp_layer_shard_size,
         ) = get_glm_dsa_cp_layer_shard_info(self)
         pool_kwargs = {}
+        pool_num_tokens = max_total_num_tokens
         if self.kv_shard_rank is not None:
             if dsa_cp_layer_shard_rank is not None or get_memory().enable_hisparse:
                 raise ValueError(
@@ -2346,9 +2359,13 @@ class KVCacheConfigurator:
             PoolCls = HiSparseDSATokenToKVPool
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
-            pool_kwargs["host_to_device_ratio"] = (
-                parse_hisparse_config().host_to_device_ratio
-            )
+            hisparse_config = parse_hisparse_config()
+            pool_kwargs["host_to_device_ratio"] = hisparse_config.host_to_device_ratio
+            pool_kwargs["use_hisparse_memory_config"] = self.use_hisparse_memory_config
+            if self.use_hisparse_memory_config:
+                assert hisparse_device_num_tokens is not None
+                pool_num_tokens = hisparse_device_num_tokens
+                pool_kwargs["logical_size"] = max_total_num_tokens
         elif dsa_cp_layer_shard_rank is not None:
             reject_out_of_tree_path(
                 current_platform, subsystem="the CP layer-split DSA KV pool"
@@ -2373,7 +2390,7 @@ class KVCacheConfigurator:
                 )
             ]
         token_to_kv_pool = PoolCls(
-            max_total_num_tokens,
+            pool_num_tokens,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
             kv_lora_rank=self.model_config.kv_lora_rank,
@@ -2889,14 +2906,24 @@ class KVCacheConfigurator:
                         )
 
                         hisparse_cfg = parse_hisparse_config()
+                        device_num_tokens = (
+                            sizes.hisparse_device_num_tokens
+                            if self.use_hisparse_memory_config
+                            else sizes.max_total_num_tokens
+                        )
+                        assert device_num_tokens is not None
                         token_to_kv_pool_allocator = HiSparseTokenToKVPoolAllocator(
-                            sizes.max_total_num_tokens,
+                            device_num_tokens,
                             page_size=get_schedule().page_size,
                             dtype=self.kv_cache_dtype,
                             device=self.device,
                             kvcache=token_to_kv_pool,
                             need_sort=need_sort,
                             host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
+                            use_hisparse_memory_config=(
+                                self.use_hisparse_memory_config
+                            ),
+                            logical_size=sizes.max_total_num_tokens,
                         )
                     elif self.kv_shard_size > 1:
                         # Logical-page sharding: index space widened xN over
@@ -3201,6 +3228,9 @@ class KVCacheConfigurator:
         )
 
         configurator = create_memory_pool_configurator(self)
+        self.use_hisparse_memory_config = getattr(
+            configurator, "use_hisparse_memory_config", False
+        )
         config = configurator.calculate_pool_sizes(
             budget_bytes, get_schedule().page_size
         )

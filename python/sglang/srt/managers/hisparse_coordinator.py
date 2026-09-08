@@ -615,6 +615,10 @@ class HiSparseCoordinator:
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
                 self.mem_pool_device: HiSparseDSATokenToKVPool = kvcache
+                resolved_host_to_device_ratio = (
+                    self.token_to_kv_pool_allocator.size_full
+                    / self.mem_pool_device.size
+                )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
@@ -625,7 +629,7 @@ class HiSparseCoordinator:
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
                     target_layer_num=self.mem_pool_device.layer_num,
-                    host_to_device_ratio=host_to_device_ratio,
+                    host_to_device_ratio=resolved_host_to_device_ratio,
                     host_size=0,
                     page_size=self.mem_pool_device.page_size,
                     layout="layer_first",

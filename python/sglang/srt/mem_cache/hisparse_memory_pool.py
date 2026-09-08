@@ -55,7 +55,13 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[list[bool]] = None,
         host_to_device_ratio: int = 2,
+        use_hisparse_memory_config: bool = True,
+        logical_size: Optional[int] = None,
     ):
+        if logical_size is None:
+            logical_size = (
+                size * host_to_device_ratio if use_hisparse_memory_config else size
+            )
         super().__init__(
             size=size,
             page_size=page_size,
@@ -69,13 +75,14 @@ class HiSparseDSATokenToKVPool(DSATokenToKVPool):
             kv_cache_dim=kv_cache_dim,
             start_layer=start_layer,
             end_layer=end_layer,
-            index_buf_size=size * host_to_device_ratio,
+            index_buf_size=logical_size,
             index_kpool=index_kpool,
             index_kpool_compress=index_kpool_compress,
             tail_extra_slots=tail_extra_slots,
             max_running_requests=max_running_requests,
             skip_topk_layers=skip_topk_layers,
         )
+        self.logical_size = logical_size
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)
 
