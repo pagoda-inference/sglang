@@ -1658,6 +1658,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
             seq_len = origin_input_len
+            swa_state_page_size = getattr(
+                self.token_to_kv_pool, "swa_page_size", page_size
+            )
 
             def _mamba_payload():
                 return [
@@ -1673,7 +1676,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             def _swa_payload():
                 window_size = self.scheduler.sliding_window_size
                 window_start = max(total_prefix_len, seq_len - window_size)
-                window_start = page_align_floor(window_start, page_size)
+                window_start = page_align_floor(window_start, swa_state_page_size)
                 window_kv_indices_full = self.req_to_token_pool.req_to_token[
                     decode_req.req.kv.req_pool_idx, window_start:seq_len
                 ]
@@ -1682,7 +1685,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         window_kv_indices_full
                     )
                 )
-                return kv_to_page_indices(window_kv_indices_swa, page_size)
+                return kv_to_page_indices(window_kv_indices_swa, swa_state_page_size)
 
             def _full_kv_pages_payload():
                 kv_indices_full = self.req_to_token_pool.req_to_token[

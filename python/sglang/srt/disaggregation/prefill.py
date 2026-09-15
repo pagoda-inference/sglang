@@ -1534,7 +1534,8 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Send a prefilled chunk to the decode server
         """
-        page_size = self.token_to_kv_pool_allocator.page_size
+        token_to_kv_pool = self.token_to_kv_pool_allocator.get_kvcache()
+        page_size = token_to_kv_pool.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
         end_idx = (
@@ -1596,7 +1597,10 @@ class SchedulerDisaggregationPrefillMixin:
                     else kvcache.sliding_window
                 )
                 window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
-                window_start = (window_start // page_size) * page_size
+                swa_state_page_size = getattr(kvcache, "swa_page_size", page_size)
+                window_start = (window_start // swa_state_page_size) * (
+                    swa_state_page_size
+                )
                 if request_window is not None:
                     return request_window.page_indices(
                         int(req.kv.req_pool_idx), window_start, seq_len
@@ -1609,13 +1613,13 @@ class SchedulerDisaggregationPrefillMixin:
                         window_kv_indices_full
                     )
                 )
-                return kv_to_page_indices(window_kv_indices_swa, page_size)
+                return kv_to_page_indices(window_kv_indices_swa, swa_state_page_size)
 
             def _full_kv_pages_payload():
                 kv_indices_full = self.req_to_token_pool.req_to_token[
                     req.kv.req_pool_idx, :seq_len
                 ]
-                return kv_to_page_indices(kv_indices_full, page_size)
+                return kv_to_page_indices(kv_indices_full, token_to_kv_pool.page_size)
 
             def _minimax_payload():
                 return minimax_index_transfer_pages(
