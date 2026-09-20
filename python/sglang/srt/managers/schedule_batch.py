@@ -2377,7 +2377,13 @@ def release_req(
     # pass offload_kv=False to skip the wasteful device->host copy.
     backup_saved = True
     # The config bag reflects role flips; server_args keeps the launch role.
-    if get_disagg().disaggregation_mode == "decode" and offload_kv:
+    # HiSparse decode owns its own retraction lifecycle; a host backup would
+    # race the sparse page mapping and the device buffer release.
+    if (
+        get_disagg().disaggregation_mode == "decode"
+        and offload_kv
+        and hisparse_coordinator is None
+    ):
         backup_saved = backup_kv_cache(
             req,
             tree_cache,

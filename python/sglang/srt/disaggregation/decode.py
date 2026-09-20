@@ -1003,7 +1003,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def release_memory_occupation(self):
         self._cancel_prefill_dp_rank_queries()
-        self.queue.clear()
+        for decode_req in self.queue:
+            if decode_req.kv_receiver is not None:
+                decode_req.kv_receiver.abort()
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+            if (
+                self.scheduler.enable_hisparse
+                and decode_req.req.req_pool_idx is not None
+            ):
+                self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
+            if decode_req.req.req_pool_idx is not None:
+                release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+        self.queue = []
+        self.pending_reqs = []
         for req in self.retracted_queue:
             discard_kv_cache_backup(
                 req,
@@ -2337,13 +2350,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 swa_tail_len=swa_tail_len,
             )
             # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
-                req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
-            )
+            try:
+                host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
+                    coordinator.req_to_host_pool,
+                    coordinator.req_to_host_pool_allocated_len,
+                    req.kv.req_pool_idx,
+                    0,
+                    coordinator.host_token_len(fill_len),
+                )
+            except Exception:
+                coordinator.request_finished(req)
+                allocator.free(kv_loc)
+                self.req_to_token_pool.free(req)
+                req.kv = None
+                req.kv_committed_len = 0
+                req.prefix_indices = torch.empty((0,), dtype=torch.int64)
+                req.extend_range = None
+                raise
         else:
             kv_loc = self._alloc_for_decode_prealloc(
                 allocator,
@@ -3112,9 +3135,35 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def release_memory_occupation(self):
         """Clean up in-flight transfers before releasing GPU memory."""
-        self.queue.clear()
+        self.abort_all()
         # Pool is being torn down; drop held entries without per-request release.
         self._deferred_releases.clear()
+
+    def abort_all(self) -> None:
+        for decode_req in self.queue:
+            if decode_req.kv_receiver is not None:
+                decode_req.kv_receiver.abort()
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+            if (
+                self.enable_staging
+                and self.staging_handler is not None
+                and self.staging_handler.is_staging_room(decode_req.req.bootstrap_room)
+            ):
+                self.staging_handler.unregister_decode_req(decode_req.req.bootstrap_room)
+            metadata_buffer_index = decode_req.metadata_buffer_index
+            if metadata_buffer_index != -1:
+                self.metadata_buffers.bootstrap_room[metadata_buffer_index] = 0
+                self.req_to_metadata_buffer_idx_allocator.free(metadata_buffer_index)
+            if (
+                self.scheduler.enable_hisparse
+                and decode_req.req.req_pool_idx is not None
+            ):
+                self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
+            if decode_req.req.req_pool_idx is not None:
+                release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+        self.queue = []
+
 
     def resume_memory_occupation(self):
         """Queues are already cleared on release; new transfers can be accepted."""
