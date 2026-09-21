@@ -1465,6 +1465,39 @@ class TestPdDecodeExtraSlots(CustomTestCase):
         # 100 // 8 == 12; every pool splits the cap the same way, so does this.
         self.assertEqual(self._extra_slots(max_running_requests=100, dp_size=8), 24)
 
+    def test_mooncake_prefill_cp_disables_cached_prefix_early_send(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+        )
+        envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.clear()
+        try:
+            handle_pd_disaggregation(server_args)
+
+            self.assertFalse(
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+            )
+        finally:
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.clear()
+
+    def test_mooncake_prefill_cp_respects_explicit_early_send(self):
+        server_args = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+        )
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+            handle_pd_disaggregation(server_args)
+
+            self.assertTrue(
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+            )
+
 
 class TestSkipTokenizerInit(unittest.TestCase):
     def test_skip_tokenizer_worker_counts(self):
