@@ -116,6 +116,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.observability.req_time_stats import (
@@ -429,6 +430,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pp_size = parallel.pp_size
         self.num_reserved_decode_tokens = num_reserved_decode_tokens
         self.transfer_backend = transfer_backend
+        self._hisparse_transfer_reserve_buffers = (
+            parse_hisparse_config().transfer_reserve_buffers
+            if scheduler.enable_hisparse
+            else 0
+        )
         # Queue for requests pending pre-allocation
         self.queue: List[DecodeRequest] = []
         self.retracted_queue: List[Req] = []
@@ -1441,6 +1447,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 0,
                 hisparse_avail // per_req_device_tokens
                 - len(self.transfer_queue.queue),
+                - self._hisparse_transfer_reserve_buffers,
             )
 
         if self.scheduler.enable_lora:

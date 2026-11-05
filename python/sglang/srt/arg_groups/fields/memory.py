@@ -245,7 +245,7 @@ class Memory(msgspec.Struct):
     hisparse_config: A[
         Optional[str],
         Arg(
-            help='A dictionary in JSON string format for hierarchical sparse attention configuration. Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2}\'',
+            help='A dictionary in JSON string format for hierarchical sparse attention configuration. Example: \'{"top_k": 2048, "device_buffer_size": 4096, "host_to_device_ratio": 2, "transfer_reserve_buffers": 1}\'',
             aliases=["--hierarchical-sparse-attention-extra-config"],
         ),
     ] = None

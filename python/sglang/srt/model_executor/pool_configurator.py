@@ -256,6 +256,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hisparse_config = parse_hisparse_config()
             self._hisparse_device_buffer_size = hisparse_config.device_buffer_size
             self._hisparse_host_to_device_ratio = hisparse_config.host_to_device_ratio
+            self._hisparse_transfer_reserve_buffers = (
+                hisparse_config.transfer_reserve_buffers
+            )
             max_running_requests = get_schedule().max_running_requests
             if max_running_requests is None:
                 raise RuntimeError(
@@ -263,6 +266,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
             self._hisparse_max_running_requests = max(
                 max_running_requests // kvc.ps.attn_dp_size, 1
+            )
+            self._hisparse_hot_buffer_requests = (
+                self._hisparse_max_running_requests
+                + self._hisparse_transfer_reserve_buffers
             )
         has_kv_on_another_pp_stage = (
             self._cell_size == 0
@@ -677,9 +684,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if self.use_hisparse_memory_config:
             host_to_device_ratio = self._hisparse_host_to_device_ratio
             hot_tokens = (
-                (self._hisparse_device_buffer_size + page_size)
-                * self._hisparse_max_running_requests
-            )
+                self._hisparse_device_buffer_size + page_size
+            ) * self._hisparse_hot_buffer_requests
             hot_tokens = ceil_align(hot_tokens, page_size)
             remaining_gpu_bytes = available_bytes - hot_tokens * self._main_kv_size
             if remaining_gpu_bytes <= 0:
@@ -732,9 +738,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
         if self.use_hisparse_memory_config:
             hot_tokens = (
-                (self._hisparse_device_buffer_size + page_size)
-                * self._hisparse_max_running_requests
-            )
+                self._hisparse_device_buffer_size + page_size
+            ) * self._hisparse_hot_buffer_requests
             hot_tokens = ceil_align(hot_tokens, page_size)
             min_logical_tokens = hot_tokens * self._hisparse_host_to_device_ratio
             if max_total_num_tokens < min_logical_tokens:
