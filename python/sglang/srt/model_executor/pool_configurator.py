@@ -265,7 +265,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     "HiSparse decode memory sizing requires --max-running-requests."
                 )
             self._hisparse_max_running_requests = max(
-                max_running_requests // kvc.ps.attn_dp_size, 1
+                max_running_requests // kvc.attn_dp_size, 1
             )
             self._hisparse_hot_buffer_requests = (
                 self._hisparse_max_running_requests

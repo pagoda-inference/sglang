@@ -1456,6 +1456,31 @@ class TestStagingWatermark(unittest.TestCase):
 
 
 class TestMooncakeHiSparseSpecIndices(CustomTestCase):
+    def test_layer_split_rank_without_draft_keeps_target_indices(self):
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            mla_compression_ratios=None,
+            kv_data_ptrs=[1000, 2000],
+            kv_item_lens=[100, 100],
+            kv_layer_ids=[],
+            num_draft_entries=0,
+        )
+        manager._send_kvcache_generic = Mock(return_value=0)
+
+        with get_context().override_server_args(enable_unified_memory=False):
+            status = manager.send_kvcache(
+                mooncake_session_id="session",
+                prefill_kv_indices=np.array([1], dtype=np.int32),
+                dst_kv_ptrs=[10000, 20000, 30000],
+                dst_kv_indices=np.array([7], dtype=np.int32),
+                executor=None,
+                dst_device_kv_indices=np.array([21], dtype=np.int32),
+            )
+
+        self.assertEqual(status, 0)
+        kwargs = manager._send_kvcache_generic.call_args.kwargs
+        self.assertIsNone(kwargs["dst_device_data_ptrs"])
+
     def test_draft_buffers_use_logical_device_indices(self):
         """A local target layer count must not turn remote target KV into draft KV."""
         for pp_size, stage_start in ((1, 0), (2, 0), (2, 2)):

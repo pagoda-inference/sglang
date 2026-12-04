@@ -120,8 +120,11 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                         "zigzag DSA CP requires moe_dense_tp_size=1, "
                         "moe_a2a_backend=deepep, ep_size=tp_size, batch_size=1."
                     )
-                assert cfg.tp_size <= 8, (
-                    "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
+                from sglang.srt.server_args import validate_cross_machine_context_parallel
+
+                validate_cross_machine_context_parallel(
+                    cfg.tp_size,
+                    context="DSA context parallelism",
                 )
                 # Interleave can shard attention heads within each CP rank.
                 # Keep an explicit CP width; default to attention TP1 as before.
