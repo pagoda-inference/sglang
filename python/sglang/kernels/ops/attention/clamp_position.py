@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.utils import is_iluvatar
+
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
@@ -52,6 +54,8 @@ class ClampPositionOp(BaseFusedOp):
         return torch.clamp(seq_lens - 1, min=0).to(torch.int64)
 
     def forward_jit(self, seq_lens: torch.Tensor) -> torch.Tensor:
+        if is_iluvatar():
+            return self.forward_native(seq_lens)
         return clamp_position_cuda(seq_lens).to(torch.int64)
 
 

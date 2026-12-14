@@ -65,7 +65,13 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
 )
 from sglang.srt.runtime_context import get_model, get_parallel, get_serving
-from sglang.srt.utils import add_prefix, is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import (
+    add_prefix,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_iluvatar,
+)
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -660,6 +666,8 @@ def _sorted_host_reads(device: int) -> bool:
     every row; with ATS the host page tables serve the reads and order costs."""
     if _is_hip:
         return False
+    if is_iluvatar():
+        return True
     from cuda.bindings import driver
 
     attr = driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES

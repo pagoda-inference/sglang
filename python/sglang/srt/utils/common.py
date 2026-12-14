@@ -160,8 +160,13 @@ def is_cuda():
 
 
 @lru_cache(maxsize=1)
+def is_iluvatar() -> bool:
+    return is_cuda() and "Iluvatar" in torch.cuda.get_device_name(0)
+
+
+@lru_cache(maxsize=1)
 def is_cuda_alike():
-    return is_cuda() or is_hip() or is_sail()
+    return is_cuda() or is_hip() or is_sail() or is_iluvatar()
 
 
 @lru_cache(maxsize=1)
@@ -392,7 +397,11 @@ def is_flashinfer_available():
     """
     if not get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true"):
         return False
-    return importlib.util.find_spec("flashinfer") is not None and is_cuda()
+    return (
+        importlib.util.find_spec("flashinfer") is not None
+        and is_cuda()
+        and not is_iluvatar()
+    )
 
 
 def is_nvidia_cublas_version_ge_12_9():

@@ -206,11 +206,16 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
+    is_iluvatar,
     log_info_on_rank0,
     make_pp_layers,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
+
+# Iluvatar exposes a CUDA-shaped backend, but its mHC execution must use the
+# non-CUDA decoder contract rather than the CUDA boundary transport.
+_is_cuda_arch = _is_cuda and not is_iluvatar()
 
 # NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
 # torch_npu.npu_rms_norm directly (imports elsewhere aren't visible in this module).
@@ -1059,9 +1064,12 @@ class MqaAttentionBase(nn.Module):
         assert self.head_dim == config.head_dim
         assert config.num_key_value_heads == 1
 
+        iluvatar_mixed = _is_iluvatar_mixed_quant_config(quant_config)
         fuse: bool = (
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
+        if iluvatar_mixed and fuse_wqa_wkv is None:
+            fuse = True
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
@@ -1078,6 +1086,7 @@ class MqaAttentionBase(nn.Module):
             keep_source_quant = (
                 quant_config is not None and quant_config.get_name() == "expert_pack"
             )
+            keep_source_quant = keep_source_quant or iluvatar_mixed
             wo_a_quant_config: Optional[QuantizationConfig] = (
                 quant_config if quantize_wo_a or keep_source_quant else None
             )
@@ -1132,6 +1141,12 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_a", prefix),
             parallel_group="attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
+        )
+        self.wo_a.bmm_geom = SimpleNamespace(
+            n_local_groups=self.n_local_groups,
+            o_lora_rank=self.o_lora_rank,
+            heads_per_group=self.n_local_heads // self.n_local_groups,
+            head_dim=self.head_dim,
         )
         if quantize_wo_a:
             assert hasattr(self.wo_a, "weight_scale_inv"), (
@@ -2809,7 +2824,6 @@ class MQALayer(MqaAttentionBase):
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
             )
-
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
             kv, k_rope = _materialize_cp_unified_fp8_kv(
@@ -3023,6 +3037,50 @@ class MQALayer(MqaAttentionBase):
                     recipe=recipe,
                 )
             else:
+                if (
+                    is_iluvatar()
+                    and getattr(self.wo_a, "use_iluvatar_w8a16_2d", False)
+                ):
+                    from ixformer.inference.functions.ops.gemm.int8.w8a16 import (
+                        w8a16,
+                    )
+
+                    group_count = self.n_local_groups
+                    weight = self.wo_a.weight.view(
+                        group_count, self.o_lora_rank, -1
+                    )
+                    scale = self.wo_a.weight_scale.view(
+                        group_count, self.o_lora_rank, 1
+                    )
+                    outputs = []
+                    for group_index in range(group_count):
+                        outputs.append(
+                            w8a16(
+                                o[:, group_index, :].contiguous(),
+                                weight[group_index],
+                                scale[group_index]
+                                .reshape(1, -1)
+                                .to(o.dtype),
+                                group_size=-1,
+                                format="TN",
+                            ).unsqueeze(1)
+                    )
+                    o = torch.cat(outputs, dim=1)
+                    return self._project_wo_b(o, defer_all_reduce)
+
+                if hasattr(self.wo_a, "W_repacked"):
+                    from ixformer.inference.functions import marlin_w8a16
+
+                    o = marlin_w8a16(
+                        o.view(o.shape[0], self.n_local_groups, -1),
+                        self.wo_a.W_repacked,
+                        self.wo_a.W_scale_repacked,
+                        group_size=-1,
+                        format=self.wo_a.W_format,
+                        batch_first=False,
+                    )
+                    return self._project_wo_b(o, defer_all_reduce)
+
                 wo_a_weight = getattr(self.wo_a, "weight", None)
                 if wo_a_weight is not None:
                     if (
@@ -3607,6 +3665,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             hidden_states, forward_batch, read_context=call
         )
         quantized = residual_batch.written_residual(forward_batch).quantized
+        if is_iluvatar():
+            quantized = None
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             hidden_states = self._run_boundary_attention(
                 hidden_states, positions, forward_batch, quantized
@@ -3626,7 +3686,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
             )
-            return output.finish(hidden_states)
+            hidden_states = output.finish(hidden_states)
+        return hidden_states
 
     @functools.cached_property
     def _can_fuse_attn_mhc(self) -> bool:
@@ -3666,6 +3727,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         )
         state.hidden_states_after_input_norm = hidden_states
         state.attn_x_quant = residual_batch.written_residual(forward_batch).quantized
+        if is_iluvatar():
+            state.attn_x_quant = None
         if get_moe_a2a_backend().is_mori():
             state.num_tokens = hidden_states.shape[0]
         state.update(
@@ -3742,7 +3805,7 @@ class DeepseekV4PlatformDecoderLayer(NonCudaDecoderMixin, DeepseekV4DecoderLayer
 
 
 DeepseekV4DecoderLayer = (
-    DeepseekV4CudaDecoderLayer if _is_cuda else DeepseekV4PlatformDecoderLayer
+    DeepseekV4CudaDecoderLayer if _is_cuda_arch else DeepseekV4PlatformDecoderLayer
 )
 
 
@@ -3828,9 +3891,9 @@ class DeepseekV4Model(nn.Module):
                 moe_routed_quant_stream=self.moe_routed_quant_stream,
             ),
             prefix=add_prefix("layers", prefix),
-            final_read=hc_boundary.FinalRead() if _is_cuda else None,
+            final_read=hc_boundary.FinalRead() if _is_cuda_arch else None,
             stage_facts=functools.partial(hc_boundary.stages, config)
-            if _is_cuda
+            if _is_cuda_arch
             else None,
         )
         if self.pp_group.is_last_rank:
@@ -3857,7 +3920,7 @@ class DeepseekV4Model(nn.Module):
                 image_token_id=_engram_image_token_id(config),
             )
 
-        if not _is_cuda:
+        if not _is_cuda_arch:
             self.use_fused_mhc_post_pre = (
                 is_cross_layer_mhc_fusion_enabled()
                 or _is_fused_mhc_post_pre_enabled_xpu()
@@ -4057,11 +4120,11 @@ class DeepseekV4Model(nn.Module):
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
         state = mhc.HcState(hidden_states)
-        if _is_cuda:
+        if _is_cuda_arch:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
         for i in range(self.start_layer, self.end_layer):
-            if _is_cuda:
+            if _is_cuda_arch:
                 layer = self.layers[i]
                 if (
                     (
@@ -4138,7 +4201,7 @@ class DeepseekV4Model(nn.Module):
                 else:
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
                 state = state.take_rows(tail.rows)
-                if _is_cuda:
+                if _is_cuda_arch:
                     hidden_states = residual_batch.set_written(state, forward_batch)
                 input_ids = tail.rows(input_ids)
                 if not (
@@ -4198,7 +4261,7 @@ class DeepseekV4Model(nn.Module):
                     cp_all_tokens=cp_extend,
                 )
                 state = state.with_residual(hidden_states)
-                if _is_cuda:
+                if _is_cuda_arch:
                     hidden_states = residual_batch.set_written(state, forward_batch)
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
@@ -4215,7 +4278,7 @@ class DeepseekV4Model(nn.Module):
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
-                if _is_cuda:
+                if _is_cuda_arch:
                     hidden_states = self.layers[i](
                         positions=positions,
                         hidden_states=hidden_states,
@@ -4243,7 +4306,7 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                     )
-        if _is_cuda:
+        if _is_cuda_arch:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None
             )
@@ -4391,7 +4454,7 @@ class DeepseekV4Model(nn.Module):
                 outputs_arr[0], outputs_arr[1], "hidden_states", hidden_states.shape[0]
             )
         finally:
-            if _is_cuda:
+            if _is_cuda_arch:
                 for child in forward_batch.tbo_children:
                     residual_batch.clear(child)
 
@@ -4404,7 +4467,7 @@ class DeepseekV4Model(nn.Module):
         input_embeds: Optional[torch.Tensor],
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
-        if not _is_cuda:
+        if not _is_cuda_arch:
             return self._forward_impl(
                 input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )
@@ -4523,9 +4586,9 @@ class DeepseekV4Model(nn.Module):
                 forward_batch=forward_batch,
             )
         else:
-            if _is_cuda:
+            if _is_cuda_arch:
                 residual_batch.start(forward_batch)
-            use_fused = not _is_cuda and self.use_fused_mhc_post_pre
+            use_fused = not _is_cuda_arch and self.use_fused_mhc_post_pre
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None
             for i in range(self.start_layer, self.end_layer):
@@ -4537,7 +4600,7 @@ class DeepseekV4Model(nn.Module):
                     else get_global_expert_distribution_recorder().with_current_layer(i)
                 )
                 with ctx:
-                    if _is_cuda:
+                    if _is_cuda_arch:
                         hidden_states = layer(
                             positions=positions,
                             hidden_states=hidden_states,
@@ -4559,7 +4622,7 @@ class DeepseekV4Model(nn.Module):
                 if capture_dspark and i in self.dspark_layers_to_capture:
                     from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 
-                    if _is_cuda:
+                    if _is_cuda_arch:
                         completed = hc_boundary.materialize(
                             hidden_states, forward_batch, consume=False
                         )
@@ -4572,7 +4635,7 @@ class DeepseekV4Model(nn.Module):
                     mhc_stream_mean(
                         completed, out=dspark_aux_hidden_states.slot(completed[:, 0])
                     )
-            if _is_cuda:
+            if _is_cuda_arch:
                 hidden_states = residual_batch.read_output(
                     hidden_states, forward_batch, hc_boundary.FinalRead(), None
                 )
@@ -4620,9 +4683,28 @@ class DeepseekV4Model(nn.Module):
 # mtp.0.ffn.experts.N.w1, ...); this maps them onto the module prefixes built here.
 _QUARK_CKPT_TO_SGLANG_MAPPER = WeightsMapper(
     orig_to_new_prefix={"layers.": "model.layers.", "mtp.": "model.mtp."},
-    orig_to_new_substr={".attn.": ".self_attn.", ".ffn.": ".mlp."},
+    orig_to_new_substr={
+        ".attn\\.": ".self_attn\\.",
+        ".ffn\\.": ".mlp\\.",
+        ".attn.": ".self_attn.",
+        ".ffn.": ".mlp.",
+    },
     orig_to_new_suffix={".w1": ".gate_proj", ".w2": ".down_proj", ".w3": ".up_proj"},
 )
+
+
+def _is_iluvatar_mixed_checkpoint(config: DeepSeekV4Config) -> bool:
+    quantization_config = getattr(config, "quantization_config", None) or {}
+    return quantization_config.get("format") == "iluvatar-mixed"
+
+
+def _is_iluvatar_mixed_quant_config(quant_config) -> bool:
+    if quant_config is None:
+        return False
+    quant_format = getattr(quant_config, "quant_format", None)
+    if isinstance(quant_format, str):
+        return quant_format == "iluvatar-mixed"
+    return quant_format.get("format") == "iluvatar-mixed"
 
 
 def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
@@ -4637,7 +4719,13 @@ class DeepseekV4ForCausalLM(nn.Module):
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         # The loader hands this mapper to every quant config; other formats were
         # written against different names, so only Quark checkpoints get it.
-        return _QUARK_CKPT_TO_SGLANG_MAPPER if _is_quark_checkpoint(config) else None
+        if _is_quark_checkpoint(config):
+            return _QUARK_CKPT_TO_SGLANG_MAPPER
+        return (
+            _QUARK_CKPT_TO_SGLANG_MAPPER
+            if _is_iluvatar_mixed_checkpoint(config)
+            else None
+        )
 
     def __init__(
         self,
@@ -5190,7 +5278,12 @@ class DeepseekV4ForCausalLM(nn.Module):
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            _is_npu
+            or _is_xpu
+            or is_iluvatar()
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
@@ -5287,7 +5380,7 @@ class DeepseekV4ForCausalLM(nn.Module):
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
 
-        fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
+        fuse_wqa_wkv = any(".wqkv_a." in name for name in params_dict)
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
         skipped_by_group: dict[str, int] = {}
         # V4 checkpoints must load every compressor / indexer tensor.
@@ -5531,8 +5624,10 @@ class DeepseekV4ForCausalLM(nn.Module):
                                 and (
                                     name.endswith(".wq_a.weight")
                                     or name.endswith(".wq_a.weight_scale_inv")
+                                    or name.endswith(".wq_a.weight_scale")
                                     or name.endswith(".wkv.weight")
                                     or name.endswith(".wkv.weight_scale_inv")
+                                    or name.endswith(".wkv.weight_scale")
                                     or name.endswith(".wq_a.qweight")
                                     or name.endswith(".wkv.qweight")
                                     or name.endswith(".wq_a.qweight_type")

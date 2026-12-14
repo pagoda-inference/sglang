@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
 )
-from sglang.srt.utils.common import is_npu
+from sglang.srt.utils.common import is_iluvatar, is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
@@ -79,6 +79,12 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
 
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
     if torch.cuda.get_device_capability()[0] < 8:
+        if is_iluvatar():
+            logger.info(
+                "Iluvatar supports bfloat16 on this device; keeping the requested dtype."
+            )
+            return
+
         logger.info(
             "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
         )
@@ -87,7 +93,7 @@ def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
         # the per-runner truth is model_config.dtype, this is the record.
         get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
         model_config.dtype = torch.float16
-        if torch.cuda.get_device_capability()[1] < 5:
+        if torch.cuda.get_device_capability()[1] < 5 and not is_iluvatar():
             raise RuntimeError("SGLang only supports sm75 and above.")
 
 

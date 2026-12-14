@@ -60,6 +60,9 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW8A8Int8,
     NPUCompressedTensorsW8A8Int8DynamicMoE,
     XPUCompressedTensorsWNA16,
+    IluvatarCompressedTensorsW4A8Int8DynamicMoE,
+    IluvatarCompressedTensorsW8A16BMM,
+    IluvatarCompressedTensorsW8A8Int8,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
     check_equal_or_regex_match,
@@ -75,12 +78,13 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_iluvatar, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_iluvatar = is_iluvatar()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -168,6 +172,10 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
+        self.target_scheme_map = {
+            key.replace("fused_wqa_wkv", "wqkv_a"): value
+            for key, value in self.target_scheme_map.items()
+        }
         self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
         self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
             self.sparsity_scheme_map
@@ -376,6 +384,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 # group, so the per-group value must win.
                 group_format = quant_config.get("format")
                 target_scheme_map[target]["format"] = group_format
+                target_scheme_map[target]["iluvatar"] = quant_config.get("iluvatar")
                 act_quant_format = is_activation_quantization_format(
                     group_format if group_format is not None else quant_format
                 )
@@ -431,20 +440,23 @@ class CompressedTensorsConfig(QuantizationConfig):
     def _is_dynamic_token_w4a8(
         self, weight_quant: BaseModel, input_quant: BaseModel
     ) -> bool:
+        if weight_quant is None or input_quant is None:
+            return False
         is_weight_4_bits = weight_quant.num_bits == 4
         is_activation_8_bits = input_quant.num_bits == 8
-        weight_strategy = (
-            weight_quant.strategy == QuantizationStrategy.GROUP.value
-            or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
+        is_int_quant = (
+            weight_quant.type == QuantizationType.INT
+            and input_quant.type == QuantizationType.INT
         )
-        is_token = (
-            weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
-        )
+        is_channel_weight = weight_quant.strategy == QuantizationStrategy.CHANNEL.value
+        is_token = input_quant.strategy == QuantizationStrategy.TOKEN.value
         is_dynamic = not weight_quant.dynamic and input_quant.dynamic
 
         return (
             is_weight_4_bits
             and is_activation_8_bits
+            and is_int_quant
+            and is_channel_weight
             and is_token
             and weight_quant.symmetric
             and is_dynamic
@@ -510,19 +522,32 @@ class CompressedTensorsConfig(QuantizationConfig):
         if weight_quant is None or input_quant is None:
             return False
 
-        is_8_bits = weight_quant.num_bits == input_quant.num_bits == 8
+        is_8_bits = (
+            weight_quant.num_bits == 8
+            and input_quant.num_bits == 8
+            and weight_quant.type == QuantizationType.INT
+            and input_quant.type == QuantizationType.INT
+        )
         weight_strategy = (
             weight_quant.strategy == QuantizationStrategy.TENSOR.value
             or weight_quant.strategy == QuantizationStrategy.CHANNEL.value
         )
-        is_token = (
-            weight_strategy and input_quant.strategy == QuantizationStrategy.TOKEN.value
-        )
+        is_token = input_quant.strategy == QuantizationStrategy.TOKEN.value
         is_dynamic = not weight_quant.dynamic and input_quant.dynamic
 
         # Both symmetric and asymmetric input quantization supported.
         # Only symmetric weight quantization supported.
-        return is_8_bits and is_token and weight_quant.symmetric and is_dynamic
+        return (
+            is_8_bits
+            and weight_strategy
+            and is_token
+            and weight_quant.symmetric
+            and is_dynamic
+        )
+
+    @property
+    def _is_iluvatar_mixed(self) -> bool:
+        return self.quant_format == "iluvatar-mixed"
 
     def _is_fp8_w8a8(
         self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
@@ -723,11 +748,31 @@ class CompressedTensorsConfig(QuantizationConfig):
         weight_quant: BaseModel,
         input_quant: BaseModel,
         format: Optional[str] = None,
+        ilu_params: Optional[dict] = None,
     ) -> CompressedTensorsLinearScheme:
         # The format of the config_group this layer matched, when it declares
         # one. Falls back to the top-level format, which is "mixed-precision"
         # (i.e. meaningless on its own) for multi-group checkpoints.
         quant_format = format if format is not None else self.quant_format
+
+        if self._is_iluvatar_mixed:
+            if self._is_dynamic_token_w8a8(weight_quant, input_quant):
+                return IluvatarCompressedTensorsW8A8Int8()
+            if (
+                weight_quant is not None
+                and input_quant is None
+                and weight_quant.num_bits == 8
+                and weight_quant.type == QuantizationType.INT
+                and weight_quant.strategy == QuantizationStrategy.CHANNEL.value
+                and not weight_quant.dynamic
+            ):
+                return IluvatarCompressedTensorsW8A16BMM(
+                    gemm_format=(ilu_params or {}).get("bmm_w8a16_gemm_format")
+                )
+            raise NotImplementedError(
+                "Unsupported Iluvatar compressed-tensors linear scheme: "
+                f"weights={weight_quant}, input_activations={input_quant}"
+            )
 
         # Detect If Mixed Precision
         if self._is_wNa16_group_channel(weight_quant, input_quant):
@@ -900,6 +945,12 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         weight_quant = scheme_dict.get("weights")
         input_quant = scheme_dict.get("input_activations")
+
+        if self._is_iluvatar_mixed and self._is_dynamic_token_w4a8(
+            weight_quant, input_quant
+        ):
+            logger.info_once("Using IluvatarCompressedTensorsW4A8Int8DynamicMoE")
+            return IluvatarCompressedTensorsW4A8Int8DynamicMoE()
 
         # MXFP4 MoE on NPU is served by NPUCompressedTensorsW4A8mxfp4MoE. Detect
         # it before the WNA16 branch: MXFP4 weights are FP4 (float) group-32 so
@@ -1074,6 +1125,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 weight_quant=weight_quant,
                 input_quant=input_quant,
                 format=scheme_format,
+                ilu_params=scheme_dict.get("iluvatar"),
             )
 
         # Raise error if device does not support the scheme
@@ -1342,6 +1394,8 @@ class CompressedTensorsFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, quantization_config: CompressedTensorsConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
+        if quantization_config.quant_format == "iluvatar-mixed":
+            self.fuse_routed_scaling_factor_in_topk = True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)

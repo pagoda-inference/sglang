@@ -10,8 +10,9 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_iluvatar, is_xpu
 
+_is_iluvatar = is_iluvatar()
 _is_xpu = is_xpu()
 
 
@@ -59,7 +60,14 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
-    if _is_xpu:
+    if _is_iluvatar:
+        intermediate_size = input.shape[-1] // 2
+        gate = input[..., :intermediate_size].clamp(max=swiglu_limit).float()
+        up = input[..., intermediate_size:].clamp(
+            min=-swiglu_limit, max=swiglu_limit
+        ).float()
+        output.copy_((torch.sigmoid(gate) * gate * up).to(output.dtype))
+    elif _is_xpu:
         from sgl_kernel import silu_and_mul_clamp
 
         silu_and_mul_clamp(input, output, float(swiglu_limit))

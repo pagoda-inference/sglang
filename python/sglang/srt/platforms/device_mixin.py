@@ -54,6 +54,7 @@ class PlatformEnum(enum.Enum):
     TPU = enum.auto()
     MPS = enum.auto()
     SAIL = enum.auto()
+    ILUVATAR = enum.auto()
     OOT = enum.auto()  # Out-of-tree (external plugin)
     UNSPECIFIED = enum.auto()
 
@@ -139,13 +140,17 @@ class DeviceMixin:
     def is_sail(self) -> bool:
         return self._enum == PlatformEnum.SAIL
 
+    def is_iluvatar(self) -> bool:
+        return self._enum == PlatformEnum.ILUVATAR
+
     def is_cuda_alike(self) -> bool:
-        """True for CUDA, ROCm, MUSA, or SAIL (all expose CUDA-like APIs)."""
+        """True for CUDA-compatible platforms (all expose CUDA-like APIs)."""
         return self._enum in (
             PlatformEnum.CUDA,
             PlatformEnum.ROCM,
             PlatformEnum.MUSA,
             PlatformEnum.SAIL,
+            PlatformEnum.ILUVATAR,
         )
 
     def is_out_of_tree(self) -> bool:

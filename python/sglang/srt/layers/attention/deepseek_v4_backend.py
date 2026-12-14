@@ -64,6 +64,7 @@ from sglang.srt.layers.attention.dsv4.compressor_v2 import (
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     _rope_fq4,
     fused_low_ratio_compress_supported,
+    rope_tail,
     token_req_indices,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
@@ -143,7 +144,7 @@ from sglang.srt.speculative.ragged_verify import (
     read_ragged_verify_mode,
     resolve_ragged_verify_layout,
 )
-from sglang.srt.utils import ceil_align, is_cuda, is_xpu
+from sglang.srt.utils import ceil_align, is_cuda, is_iluvatar, is_xpu
 from sglang.srt.utils.common import async_h2d
 
 if TYPE_CHECKING:
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
+_is_iluvatar = is_iluvatar()
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +200,6 @@ def _get_target_verify_bs(forward_batch: ForwardBatch) -> int:
 
 T = TypeVar("T", bound=Optional[torch.Tensor])
 
-
 def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
     if x is None:
         return None
@@ -207,12 +208,162 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
     return F.pad(x, pad=(0, target_size - curr_size), mode="constant", value=-1)
 
 
+def _iluvatar_token_indices(indices: torch.Tensor) -> torch.Tensor:
+    rows = indices.reshape(-1, indices.shape[-1])
+    target_size = ceil_align(rows.shape[-1], 256)
+    if target_size != rows.shape[-1]:
+        rows = F.pad(
+            rows,
+            pad=(0, target_size - rows.shape[-1]),
+            mode="constant",
+            value=-1,
+        )
+    elif rows.stride(0) % 256 != 0:
+        rows = rows.contiguous()
+    return rows
+
+
+def _iluvatar_token_topk_length(
+    topk_length: Optional[torch.Tensor], q: torch.Tensor
+) -> torch.Tensor:
+    batch_size, query_length = q.shape[:2]
+    if topk_length.ndim == 2 and tuple(topk_length.shape) == (
+        batch_size,
+        query_length,
+    ):
+        return topk_length.reshape(-1).contiguous()
+    if topk_length.shape[0] == batch_size:
+        return topk_length.repeat_interleave(query_length).contiguous()
+    if topk_length.numel() == batch_size * query_length:
+        return topk_length.reshape(-1).contiguous()
+    raise ValueError(
+        "Iluvatar DSV4 MLA got invalid topk length shape "
+        f"{tuple(topk_length.shape)} for q shape {tuple(q.shape)}"
+    )
+
+
+def _gather_iluvatar_bf16_k_cache(
+    cache: torch.Tensor, token_ids: torch.Tensor
+) -> torch.Tensor:
+    if cache.dtype != torch.bfloat16:
+        raise ValueError(
+            "Iluvatar BF16 sparse prefill gather requires a bfloat16 cache, got "
+            f"{cache.dtype}"
+        )
+    if cache.shape[-1] % 512 != 0:
+        raise ValueError(
+            "Iluvatar BF16 sparse prefill cache width is not a multiple of 512: "
+            f"{tuple(cache.shape)}"
+        )
+    rows = cache.view(-1, 512)
+    gathered = rows.index_select(0, token_ids.long())
+    return gathered.view(-1, 1, 512)
+
+
 def _create_flashmla_metadata():
-    if get_platform().is_sm120 or _is_xpu:
+    if get_platform().is_sm120 or _is_xpu or _is_iluvatar:
         return None
     from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
     return get_mla_metadata()[0]
+
+
+def _iluvatar_flash_mla_with_kvcache(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    head_dim_v: int,
+    block_table: Optional[torch.Tensor],
+    cache_seqlens: Optional[torch.Tensor],
+    tile_scheduler_metadata: Optional[torch.Tensor],
+    softmax_scale: float,
+    is_fp8_kvcache: bool,
+    indices: torch.Tensor,
+    topk_length: torch.Tensor,
+    attn_sink: Optional[torch.Tensor],
+    extra_k_cache: Optional[torch.Tensor],
+    extra_indices_in_kvcache: Optional[torch.Tensor],
+    extra_topk_length: Optional[torch.Tensor],
+):
+    if head_dim_v != 512:
+        raise ValueError(f"Iluvatar DSV4 MLA requires head_dim_v=512, got {head_dim_v}")
+    if not is_fp8_kvcache:
+        from ixformer.inference.functions import flash_mla_sparse_with_kvcache
+
+        output = flash_mla_sparse_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            indices=indices,
+            topk_length=topk_length,
+            sm_scale=softmax_scale,
+            attn_sink=attn_sink,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices_in_kvcache,
+            extra_topk_length=extra_topk_length,
+        )
+        return output, None, None
+
+    from ixformer.inference.functions.models import deepseek_v41 as ixfops
+
+    if k_cache.ndim == 4 and k_cache.shape[2] == 1:
+        k_cache = k_cache.squeeze(2)
+    if k_cache.dtype == torch.float8_e4m3fn:
+        k_cache = k_cache.view(torch.uint8)
+    if (
+        extra_k_cache is not None
+        and extra_k_cache.ndim == 4
+        and extra_k_cache.shape[2] == 1
+    ):
+        extra_k_cache = extra_k_cache.squeeze(2)
+        if extra_k_cache.dtype == torch.float8_e4m3fn:
+            extra_k_cache = extra_k_cache.view(torch.uint8)
+
+    if k_cache.shape[-1] != 584 or k_cache.dtype != torch.uint8:
+        raise ValueError(
+            "Iluvatar DSV4 MLA requires the V4 packed uint8 cache, got shape "
+            f"{tuple(k_cache.shape)} and dtype {k_cache.dtype}"
+        )
+    if extra_k_cache is not None and (
+        extra_k_cache.shape[-1] != 584 or extra_k_cache.dtype != torch.uint8
+    ):
+        raise ValueError(
+            "Iluvatar DSV4 MLA requires the V4 packed uint8 extra cache, got shape "
+            f"{tuple(extra_k_cache.shape)} and dtype {extra_k_cache.dtype}"
+        )
+
+    if q.ndim != 4:
+        raise ValueError(
+            f"Iluvatar DSV4 MLA requires 4D q, got shape {tuple(q.shape)}"
+        )
+
+    token_indices = _iluvatar_token_indices(indices)
+    token_topk_length = _iluvatar_token_topk_length(topk_length, q)
+    token_extra_indices = (
+        None
+        if extra_indices_in_kvcache is None
+        else _iluvatar_token_indices(extra_indices_in_kvcache)
+    )
+    token_extra_topk_length = (
+        None
+        if extra_topk_length is None
+        else _iluvatar_token_topk_length(extra_topk_length, q)
+    )
+    token_q = q.reshape(-1, q.shape[2], q.shape[3]).contiguous()
+    q_packed, q_scales = ixfops.quant_mla_q_packed_fp8(token_q)
+    output = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    ixfops.sparse_mla_packed_fp8(
+        q_packed,
+        q_scales,
+        k_cache,
+        token_indices,
+        softmax_scale,
+        token_topk_length,
+        attn_sink,
+        extra_k_cache,
+        token_extra_indices,
+        token_extra_topk_length,
+        output.reshape(-1, q.shape[2], q.shape[3]),
+    )
+    return output, None, None
 
 
 # FlashMLA's head64 sm100 decode scheduling constants; not exported, so they hold
@@ -1259,12 +1410,15 @@ class DeepseekV4AttnBackend(
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
-        if is_cuda():
+        self._swa_interleaved = (
+            self.token_to_kv_pool.get_swa_key_layout().is_interleaved
+        )
+        if _is_iluvatar:
+            self._flash_mla_with_kvcache = _iluvatar_flash_mla_with_kvcache
+            self._flashmla_split_kv_min_topk = float("inf")
+        elif is_cuda():
             from sglang.kernels.ops.attention import flash_mla_interface
 
-            self._swa_interleaved = (
-                self.token_to_kv_pool.get_swa_key_layout().is_interleaved
-            )
             self._flash_mla_with_kvcache = functools.partial(
                 flash_mla_interface.flash_mla_with_kvcache,
                 use_legacy=not self._swa_interleaved,
@@ -3871,6 +4025,12 @@ class DeepseekV4AttnBackend(
                     loc=slots,
                     cache_k=layer.indexer.index_keys(latent, freqs),
                 )
+        if _is_iluvatar and pool.uses_iluvatar_bf16_kv:
+            latent = rope_tail(latent, freqs, layer.rope_head_dim)
+            pool.set_extra_key_buffer_fused(
+                layer_id=layer.layer_id, loc=slots, cache_k=latent
+            )
+            return
         if pool.get_extra_key_layout(layer.layer_id).is_fp4:
             # The fp4 cache stores e2m1 codes: the kernel rotates the tail and
             # rounds once, with no fake quantization in between.
@@ -4365,7 +4525,7 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
-                if self.is_dsv41 and (
+                if self.is_dsv41 and not _is_iluvatar and (
                     not self._swa_interleaved
                     or _flashmla_v41_splits_kv(
                         swa_page_indices,
@@ -4389,7 +4549,7 @@ class DeepseekV4AttnBackend(
                     cache_seqlens=None,
                     tile_scheduler_metadata=flashmla_metadata,
                     softmax_scale=self.softmax_scale,
-                    is_fp8_kvcache=True,
+                    is_fp8_kvcache=not token_to_kv_pool.uses_iluvatar_bf16_kv,
                     indices=swa_page_indices,
                     topk_length=swa_topk_lengths,
                     attn_sink=attn_sink,
@@ -4416,7 +4576,9 @@ class DeepseekV4AttnBackend(
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
-        if _is_xpu:
+        if _is_iluvatar:
+            from ixformer.inference.functions import flash_mla_sparse_fwd
+        elif _is_xpu:
             from sgl_kernel import flash_mla_sparse_fwd
         else:
             from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -4465,22 +4627,37 @@ class DeepseekV4AttnBackend(
                 compressed_slice = workspace[:n_compressed]
             swa_slice = workspace[n_compressed:]
 
+        iluvatar_bf16_kv = _is_iluvatar and token_to_kv_pool.uses_iluvatar_bf16_kv
         if compressed_slice is not None:
-            dequantize_k_cache_paged_dsv4(
-                extra_k_cache,
-                flat_token_ids,
-                page_size=extra_page_size,
-                out=compressed_slice,
-                layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+            if iluvatar_bf16_kv:
+                compressed_slice.copy_(
+                    _gather_iluvatar_bf16_k_cache(extra_k_cache, flat_token_ids)
+                )
+            else:
+                dequantize_k_cache_paged_dsv4(
+                    extra_k_cache,
+                    flat_token_ids,
+                    page_size=extra_page_size,
+                    out=compressed_slice,
+                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                )
+        swa_k_cache = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
+        if iluvatar_bf16_kv:
+            swa_slice.copy_(
+                _gather_iluvatar_bf16_k_cache(swa_k_cache, cache.swa_token_ids)
             )
-        dequantize_k_cache_paged_dsv4(
-            token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.swa_token_ids,
-            page_size=cache.swa_page_size,
-            out=swa_slice,
-            layout=token_to_kv_pool.get_swa_key_layout(),
-        )
+        else:
+            dequantize_k_cache_paged_dsv4(
+                swa_k_cache,
+                cache.swa_token_ids,
+                page_size=cache.swa_page_size,
+                out=swa_slice,
+                layout=token_to_kv_pool.get_swa_key_layout(),
+            )
         kv = workspace
+        q_dtype = q_flat.dtype
+        if _is_iluvatar and q_dtype != kv.dtype:
+            q_flat = q_flat.to(kv.dtype)
 
         if cos_sin_cache is not None:
             return self._forward_mega_prefill(
@@ -4493,7 +4670,7 @@ class DeepseekV4AttnBackend(
                 topk_length=combined_lens,
             )
 
-        o, _, _ = flash_mla_sparse_fwd(
+        o = flash_mla_sparse_fwd(
             q=q_flat,
             kv=kv,
             indices=combined_indices.unsqueeze(1),
@@ -4502,6 +4679,8 @@ class DeepseekV4AttnBackend(
             attn_sink=attn_sink,
             topk_length=combined_lens,
         )
+        if _is_iluvatar and o.dtype != q_dtype:
+            o = o.to(q_dtype)
         return o
 
     def _prepare_q8kv8_q_and_sink(

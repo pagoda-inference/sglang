@@ -18,7 +18,7 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_iluvatar
 from sglang.srt.utils.common import is_gfx1250_supported
 
 _is_hip = is_hip()
@@ -225,11 +225,19 @@ def _use_deep_gemm_hc_prenorm() -> bool:
 
 
 def _use_tilelang_mhc_pre() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip()
+    return (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        and not is_hip()
+        and not is_iluvatar()
+    )
 
 
 def _use_tilelang_mhc_post() -> bool:
-    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and not is_hip()
+    return (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+        and not is_hip()
+        and not is_iluvatar()
+    )
 
 
 FP8 = "float8_e4m3"
@@ -440,6 +448,10 @@ def hc_split_sinkhorn(
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult),
             mixes.new_empty(b, s, hc_mult, hc_mult),
+        )
+    if is_iluvatar():
+        return _hc_split_sinkhorn_triton(
+            mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
         )
     if is_gfx1250_supported():
         # TileLang's CK-backed addressing doesn't compile on gfx1250; use the
@@ -1334,6 +1346,10 @@ def mhc_post(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    if is_iluvatar():
+        if post_layer_mix.dim() == 2:
+            post_layer_mix = post_layer_mix.unsqueeze(-1)
+        return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     if is_dsa_prefill_cp_interleave():
         x = strict_contiguous(x)
         residual = strict_contiguous(residual)

@@ -397,6 +397,7 @@ def is_deepseek_v4(config) -> bool:
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
+        "IluDeepseekV41ForCausalLM",
     )
 
 
@@ -729,6 +730,8 @@ class ModelConfig:
             "routed_experts_quant_method"
         )
         self.is_fp4_experts: bool = routed_experts_quant_method == "mxfp4"
+        if quantization_config.get("format") == "iluvatar-mixed":
+            self.is_fp4_experts = False
         if self.is_fp4_experts:
             logger.info("Detected mixed checkpoint layout: routed experts are MXFP4.")
 
@@ -742,7 +745,11 @@ class ModelConfig:
             logger.info("Detected MiMo-V2 mxfp4 routed-expert layout.")
 
         # DSV4 mxfp4 layout applies only when the ckpt does not opt in above.
-        if is_deepseek_v4(self.hf_config) and routed_experts_quant_method is None:
+        if (
+            is_deepseek_v4(self.hf_config)
+            and routed_experts_quant_method is None
+            and quantization_config.get("format") != "iluvatar-mixed"
+        ):
             self.is_fp4_experts = envs.SGLANG_DSV4_FP4_EXPERTS.get()
             if (
                 not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()

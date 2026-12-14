@@ -30,6 +30,11 @@ from .compressed_tensors_wNa16_moe import (
     CompressedTensorsWNA16TritonMoE,
     NPUCompressedTensorsW4A16Int4DynamicMoE,
 )
+from .compressed_tensors_iluvatar import (
+    IluvatarCompressedTensorsW4A8Int8DynamicMoE,
+    IluvatarCompressedTensorsW8A16BMM,
+    IluvatarCompressedTensorsW8A8Int8,
+)
 
 __all__ = [
     "CompressedTensorsLinearScheme",
@@ -54,4 +59,7 @@ __all__ = [
     "CompressedTensorsMxInt4MoE",
     "CompressedTensorsW4AFP8MoE",
     "NPUCompressedTensorsW4A8mxfp4MoE",
+    "IluvatarCompressedTensorsW8A8Int8",
+    "IluvatarCompressedTensorsW8A16BMM",
+    "IluvatarCompressedTensorsW4A8Int8DynamicMoE",
 ]

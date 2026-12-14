@@ -9,7 +9,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_iluvatar
 
 from .kv_layout import KVLayout
 from .utils import make_name
@@ -94,7 +94,7 @@ def fused_store_cache(
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
     """
     layout = KVLayout.parse(layout)
-    if is_hip_runtime() and layout is KVLayout.V4:
+    if (is_hip_runtime() or is_iluvatar()) and layout is KVLayout.V4:
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"
         from sglang.kernels.ops.kvcache.triton_store_cache import (
             triton_fused_store_cache,

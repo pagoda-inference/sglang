@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_iluvatar
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -41,6 +41,8 @@ class DSATopKBackend(Enum):
         """
         if model_runner.is_draft_worker:
             return cls(get_spec().speculative_dsa_topk_backend)
+        if is_iluvatar():
+            return cls.TORCH
         return cls(get_exec().kernel.dsa_topk_backend)
 
     def is_sgl_kernel(self) -> bool:

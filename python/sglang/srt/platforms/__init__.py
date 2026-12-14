@@ -20,6 +20,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.platforms.iluvatar import IluvatarSRTPlatform
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
 from sglang.srt.platforms.musa import MusaSRTPlatform
@@ -36,6 +37,10 @@ _current_platform: SRTPlatform | None = None
 
 def _is_cuda_available() -> bool:
     return bool(torch.cuda.is_available() and torch.version.hip is None)
+
+
+def _is_iluvatar_available() -> bool:
+    return bool(torch.cuda.is_available() and "Iluvatar" in torch.cuda.get_device_name())
 
 
 def _is_rocm_available() -> bool:
@@ -136,6 +141,10 @@ def _resolve_platform() -> SRTPlatform:
         logger.info("OOT platform plugin activated: %s -> %s", selected, result)
         return _load_platform_class(result)()
 
+    if _is_iluvatar_available():
+        logger.debug("Using the in-tree Iluvatar SRTPlatform.")
+        return IluvatarSRTPlatform()
+
     # Auto-discover: import and activate all plugins, expect exactly one
     all_plugins = load_plugins_by_group(PLATFORM_PLUGINS_GROUP)
 
@@ -158,6 +167,9 @@ def _resolve_platform() -> SRTPlatform:
                 "No platform plugin detected. Using SAIL SRTPlatform defaults."
             )
             return SailSRTPlatform()
+        if _is_iluvatar_available():
+            logger.debug("Using Iluvatar SRTPlatform defaults.")
+            return IluvatarSRTPlatform()
         if _is_cuda_available():
             logger.debug(
                 "No platform plugin detected. Using CUDA SRTPlatform defaults."

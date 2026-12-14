@@ -16,12 +16,24 @@ _VISION_FIELDS = {
 }
 
 
+_NATIVE_TEXT_FIELDS = {
+    "n_layers": "num_hidden_layers",
+    "dim": "hidden_size",
+    "n_heads": "num_attention_heads",
+    "moe_inter_dim": "moe_intermediate_size",
+    "n_mtp_layers": "num_nextn_predict_layers",
+}
+
+
 def _config_dict(config):
     return config.to_dict() if isinstance(config, PretrainedConfig) else dict(config)
 
 
 def normalize_deepseek_v41_config(values):
     values = dict(values)
+    for source, target in _NATIVE_TEXT_FIELDS.items():
+        if source in values:
+            values.setdefault(target, values[source])
     text = values.pop("text_config", None)
     vision = values.pop("vision_config", None)
     if text is not None:
@@ -35,7 +47,10 @@ def normalize_deepseek_v41_config(values):
                 values.setdefault(target, vision[source])
     if "model_type" in values:
         values["model_type"] = "deepseek_v41"
-    if values.get("architectures") == ["DeepseekV41ForCausalLM"]:
+    if values.get("architectures") in (
+        ["DeepseekV41ForCausalLM"],
+        ["IluDeepseekV41ForCausalLM"],
+    ):
         values["architectures"] = ["DeepseekV4ForCausalLM"]
     return values
 

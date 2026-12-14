@@ -36,7 +36,7 @@ from sglang.srt.utils import add_prefix, ceil_align, is_cuda, is_hip, is_npu
 if is_cuda():
     try:
         import deep_gemm
-    except ImportError as e:
+    except (ImportError, OSError) as e:
         deep_gemm = e
 
 if is_npu():

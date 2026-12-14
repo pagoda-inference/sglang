@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.common import (
     get_quantization_config,
+    is_iluvatar,
     is_mps,
     parse_connector_type,
 )
@@ -478,6 +479,13 @@ def handle_model_specific_adjustments(server_args: Any):
         # Before the CP validation: V4.1 rejects CP outright, the actionable message.
         validate_deepseek_v41_features(server_args)
         validate_deepseek_v4_cp(server_args)
+
+        if is_iluvatar():
+            envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.set(True)
+            envs.SGLANG_DSA_FUSE_TOPK.set(False)
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
+            envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.set(False)
+            envs.SGLANG_OPT_USE_TOPK_V2.set(False)
 
         if get_platform().is_sm120:
             # FP8 wo_a stays opt-in on SM120: only recent DeepGEMM builds ship

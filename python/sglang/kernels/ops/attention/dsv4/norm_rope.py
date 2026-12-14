@@ -8,13 +8,14 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_hip, is_xpu
+from sglang.srt.utils import is_hip, is_iluvatar, is_xpu
 
 from .kv_layout import KVLayout
 from .utils import make_name
 
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_iluvatar = is_iluvatar()
 
 if _is_xpu:
     from sgl_kernel import fused_k_norm_rope_flashmla as fused_k_norm_rope_flashmla_xpu
@@ -155,7 +156,7 @@ def fused_rope_inplace(
         positions: [batch_size] int32 or int64, indices into freqs_cis
         inverse: if True, apply inverse rotation (conjugate freqs)
     """
-    if _is_hip or _is_xpu:
+    if _is_hip or _is_xpu or _is_iluvatar:
         from sglang.kernels.ops.attention.dsv4.rope import (
             apply_rotary_emb_triton,
         )
@@ -208,6 +209,21 @@ def fused_q_norm_rope(
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     head_dim = q_input.shape[-1]
     rope_dim = freqs_real.shape[-1]
+    if _is_iluvatar:
+        from .rope import apply_rotary_emb_triton
+
+        q_output.copy_(q_input)
+        if eps is not None:
+            variance = q_output.float().pow(2).mean(dim=-1, keepdim=True)
+            q_output.mul_(torch.rsqrt(variance + eps).to(q_output.dtype))
+        apply_rotary_emb_triton(
+            q_output[..., -rope_dim:],
+            freqs_cis,
+            positions=positions,
+        )
+        if fp8_output is not None:
+            fp8_output.copy_(q_output)
+        return
     if _is_xpu:
         assert eps is not None
         fused_q_norm_rope_xpu(q_input, q_output, freqs_real, positions, eps)
@@ -319,6 +335,36 @@ def fused_k_norm_rope_flashmla(
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     head_dim = kv.shape[-1]
     rope_dim = freqs_real.shape[-1]
+    if _is_iluvatar:
+        from sglang.kernels.ops.attention.fused_qk_norm_rope_store import (
+            fused_qk_norm_rope_swa_store,
+        )
+
+        assert q is None
+        freqs = torch.view_as_real(freqs_cis)
+        q_input = kv.view(1, kv.shape[0], head_dim)
+        q_output = torch.empty(
+            (kv.shape[0], 1, head_dim), dtype=kv.dtype, device=kv.device
+        )
+        fused_qk_norm_rope_swa_store(
+            q=q_input,
+            kv=kv,
+            q_norm_weight=None,
+            kv_norm_weight=kv_weight,
+            q_rms_eps=eps,
+            kv_rms_eps=eps,
+            rope_head_dim=rope_dim,
+            cos_cache=freqs[..., 0].contiguous(),
+            sin_cache=freqs[..., 1].contiguous(),
+            positions=positions,
+            swa_cache=kvcache,
+            swa_loc=out_loc,
+            swa_page_size=page_size,
+            q_out=q_output,
+            dtype=kv.dtype,
+            bf16_store=False,
+        )
+        return
     if _is_xpu:
         assert layout is KVLayout.V4, "the V4.1 KV layouts are CUDA (sm100) only"
         assert q is None, "the XPU K kernel does not rope q"

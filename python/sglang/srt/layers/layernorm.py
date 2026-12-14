@@ -41,6 +41,7 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_gfx1250_supported,
     is_hip,
+    is_iluvatar,
     is_musa,
     is_npu,
     is_xpu,
@@ -49,6 +50,7 @@ from sglang.srt.utils import (
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
 _is_hip = is_hip()
+_is_iluvatar = is_iluvatar()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
@@ -522,6 +524,8 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if _is_iluvatar:
+            return self.forward_native(x, residual, post_residual_addition)
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:

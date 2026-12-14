@@ -40,7 +40,7 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip, is_iluvatar
 from sglang.srt.utils.common import get_cuda_graph_max_batch_size
 
 logger = logging.getLogger(__name__)
@@ -378,6 +378,46 @@ class DeepSeekV4SingleKVPool(KVCache):
 
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Use get_key_buffer instead.")
+
+
+class DeepSeekV4IluvatarBF16KVPool(DeepSeekV4SingleKVPool):
+    """Paged BF16 KV pool for the ivcore11 native sparse-MLA kernel."""
+
+    @property
+    def is_iluvatar_bf16(self) -> bool:
+        return True
+
+    def get_bytes_per_token(self) -> int:
+        return 512
+
+    def create_buffer(self, *, num_pages: int):
+        if self.dtype != torch.bfloat16:
+            raise ValueError(
+                "The Iluvatar BF16 DSV4 KV pool requires bfloat16, got "
+                f"{self.dtype}"
+            )
+        self.kv_cache_total_dim = self.get_bytes_per_token()
+        self.bytes_per_page_padded = self.page_size * self.kv_cache_total_dim
+        return torch.zeros(
+            num_pages,
+            self.bytes_per_page_padded,
+            dtype=self.dtype,
+            device=self.device,
+        )
+
+    def set_key_buffer_fused(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        freqs_cis: Optional[torch.Tensor] = None,
+    ) -> None:
+        if freqs_cis is not None:
+            raise ValueError("The Iluvatar BF16 cache receives rotated rows")
+        rows = self.kv_buffer[layer_id].view(-1, self.kv_cache_total_dim)
+        valid = (loc >= 0) & (loc < rows.shape[0])
+        if valid.any():
+            rows[loc[valid].long()] = cache_k[valid]
 
 
 class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
@@ -790,7 +830,14 @@ class DeepSeekV4IndexerPool(KVCache):
             1
         )  # [n, 128]
         exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
-        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
+        if is_iluvatar():
+            # CoreX's IXRTC compiler currently rejects the vectorized exp2 kernel.
+            scale_blocks = torch.pow(2.0, exps.float() - 127)
+            scales = scale_blocks.unsqueeze(-1).expand(-1, -1, 32).reshape(
+                exps.shape[0], -1
+            )
+        else:
+            scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
         return (vals * scales).to(torch.bfloat16)
 
 
@@ -998,6 +1045,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
+
 
         self.max_num_reqs = max_num_reqs
         # PD preallocation can exceed max_num_reqs;
@@ -1667,6 +1715,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         physical rows for the allocator's dummy logical page.
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the NPU bf16
         PA_ND variant, which needs ``global_page_size`` for its kernel view."""
+        if is_iluvatar() and dtype == torch.bfloat16:
+            cls = DeepSeekV4IluvatarBF16KVPool
         return cls(
             size,
             page_size,
@@ -1970,6 +2020,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""
         return layer_id - self._stage_start
 
+    @property
+    def uses_iluvatar_bf16_kv(self) -> bool:
+        return isinstance(self.swa_kv_pool, DeepSeekV4IluvatarBF16KVPool)
+
     def get_swa_raw_buffer(self, layer_id: int) -> torch.Tensor:
         if self.request_window is not None:
             return self.request_window.buffer(self._swa_local_layer_id(layer_id))
@@ -2026,6 +2080,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_swa_key_bytes_per_token(self) -> int:
         """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
         kernel detects the SWA cache's format from."""
+        if self.uses_iluvatar_bf16_kv:
+            return self.swa_kv_pool.kv_cache_total_dim
         if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
@@ -2182,6 +2238,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        if self.uses_iluvatar_bf16_kv:
+            return self.swa_kv_pool.set_key_buffer_fused(
+                self._swa_local_layer_id(layer_id), swa_loc, cache_k
+            )
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2203,6 +2263,20 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        if self.uses_iluvatar_bf16_kv:
+            from sglang.kernels.ops.attention.dsv4.rope import (
+                apply_rotary_emb_triton,
+                fused_norm_rope_inplace_triton,
+            )
+
+            fused_norm_rope_inplace_triton(
+                kv, kv_weight, eps, freqs_cis, positions=positions
+            )
+            if q is not None:
+                apply_rotary_emb_triton(q, freqs_cis, positions=positions)
+            return self.swa_kv_pool.set_key_buffer_fused(
+                self._swa_local_layer_id(layer_id), swa_loc, kv
+            )
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(

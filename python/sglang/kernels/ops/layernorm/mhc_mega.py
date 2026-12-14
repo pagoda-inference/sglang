@@ -9,7 +9,10 @@ import torch
 from sglang.srt.utils import is_cuda
 
 if is_cuda():
-    import deep_gemm
+    try:
+        import deep_gemm
+    except (ImportError, OSError) as deep_gemm_import_error:
+        deep_gemm = deep_gemm_import_error
 
 
 def mhc_mega_boundary(
