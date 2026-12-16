@@ -8,8 +8,9 @@ ep_size=${EP_SIZE:-8}
 attn_dp_size=${ATTN_DP_SIZE:-16}
 moe_dp_size=${MOE_DP_SIZE:-1}
 port=${PORT:-30000}
-offload_group_size=${OFFLOAD_GROUP_SIZE:-16}
-mem_fraction_static=${MEM_FRACTION_STATIC:-0.93}
+offload_group_size=${OFFLOAD_GROUP_SIZE:-32}
+offload_prefetch_step=${OFFLOAD_PREFETCH_STEP:-1}
+mem_fraction_static=${MEM_FRACTION_STATIC:-0.94}
 max_running_requests=${MAX_RUNNING_REQUESTS:-2}
 
 kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
@@ -28,9 +29,10 @@ export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
 export SGLANG_OPT_FUSE_WQA_WKV=1
 export SGLANG_ENABLE_JIT_DEEPGEMM=0
 export SGLANG_IS_FLASHINFER_AVAILABLE=false
+export SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=${SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS:-1}
 
 speculative_args=()
-if [ "${ENABLE_DSPARK:-1}" = "1" ]; then
+if [ "${ENABLE_DSPARK:-0}" = "1" ]; then
     speculative_args+=(
         --speculative-algorithm DSPARK
         --speculative-num-draft-tokens 6
@@ -63,7 +65,7 @@ exec python3 -m sglang.launch_server \
     --offload-mode cpu \
     --offload-group-size "$offload_group_size" \
     --offload-num-in-group 1 \
-    --offload-prefetch-step 1 \
+    --offload-prefetch-step "$offload_prefetch_step" \
     --host 0.0.0.0 \
     --port "$port" \
     --skip-server-warmup

@@ -1,0 +1,144 @@
+---
+title: "Iluvatar DeepSeek-V4.1 Flash W4A8"
+---
+
+# Iluvatar SGLang DeepSeek-V4.1 Flash W4A8 Startup
+
+This page records the current reproducible deployment used for Iluvatar CoreX
+testing. It is intentionally focused on the private test environment and the
+performance-tuned CPU offload configuration.
+
+## Test machine
+
+- Host: `192.168.4.29` (`bdsz-node0013.192.168.4.29`)
+- Platform: Iluvatar CoreX, 16 cards, 32 GiB per card
+- Service endpoint: `http://192.168.4.29:30000`
+- Deployment mode: Docker container, not a Kubernetes Pod
+- SSH access: `ssh root@192.168.4.29`
+
+## Runtime image
+
+- Image: `dsv41-pd-prefill:20261117-cancel-supply-fix`
+- Image ID: `sha256:870037fa1bc3874ade3e6de88e8a1fa7f703eead1e9a5d5586ee4a58ba83d741`
+- Base image: `10.150.9.98:80/infra/vllm:iluvatar-501-0.31.0-fbe18ddff5c`
+- Container: `sglang-iluvatar-runtime`
+
+The image already existed on the host. It was not rebuilt, committed, or
+modified. SGLang source, the kernel shim, model files, and logs are mounted
+from `/ssd`, so source updates only require restarting the service.
+
+The container mounts:
+
+```text
+/ssd                                        -> /ssd                                        rw
+/usr/local/corex/lib64/libcuda.so.1         -> /usr/local/corex/lib64/libcuda.so.1         ro
+/usr/local/corex/lib64/libixml.so           -> /usr/local/corex/lib64/libixml.so           ro
+```
+
+## Source and model
+
+- Local development branch: `ac72-v0523-iluvatar-dsv41`
+- Remote deployment path: `/ssd/sglang-ac72-v0523-ilu`
+- Model: `/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8`
+- Served model name: `/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8`
+
+The remote deployment path is a copied source tree and does not contain `.git`.
+Make changes and commits in the local repository, synchronize the source tree to
+the host, then restart the service.
+
+## Recommended startup strategy
+
+For the fastest measured decode performance, use:
+
+- CPU offload group size: `32`
+- Device tensor cache: enabled
+- DSpark: disabled
+- Static memory fraction: `0.94`
+- Maximum context length: `100000`
+- Maximum running requests: `2`
+
+Start the service with:
+
+```bash
+docker exec -d sglang-iluvatar-runtime bash -lc \
+  'cd /ssd/sglang-ac72-v0523-ilu && \
+   nohup bash scripts/start_iluvatar_dsv41_dspark_offload.sh \
+   > /ssd/logs/dspark_group32_cached_no_dspark.log 2>&1'
+```
+
+The startup script defaults to the recommended strategy. DSpark can still be
+enabled explicitly with `ENABLE_DSPARK=1` for comparison.
+
+Check health:
+
+```bash
+curl http://192.168.4.29:30000/health
+```
+
+Follow logs:
+
+```bash
+docker exec -it sglang-iluvatar-runtime bash -lc \
+  'tail -f /ssd/logs/dspark_group32_cached_no_dspark.log'
+```
+
+## Required environment
+
+The startup script sets:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+SGLANG_FL_OOT_ENABLED=0
+USE_FLAGGEMS=0
+SGLANG_PLUGINS=__none__
+SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+SGLANG_OPT_FUSE_WQA_WKV=1
+SGLANG_ENABLE_JIT_DEEPGEMM=0
+SGLANG_IS_FLASHINFER_AVAILABLE=false
+SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1
+```
+
+The effective Python path is:
+
+```text
+/ssd/sgl_kernel-iluvatar-shim:/ssd/sglang-ac72-v0523-ilu/python:<image PYTHONPATH>
+```
+
+Useful script overrides include:
+
+```bash
+MODEL_PATH=/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8
+TP_SIZE=16
+EP_SIZE=8
+ATTN_DP_SIZE=16
+MOE_DP_SIZE=1
+PORT=30000
+OFFLOAD_GROUP_SIZE=32
+OFFLOAD_PREFETCH_STEP=1
+MEM_FRACTION_STATIC=0.94
+MAX_RUNNING_REQUESTS=2
+ENABLE_DSPARK=0
+```
+
+## Benchmark summary
+
+The following results use the benchmark script defaults with `INPUT_LEN=4096`,
+`OUTPUT_LEN=64`, `BATCH=1`, and `NUM_PROMPTS=3`.
+
+| Configuration | Mean TPOT |
+| --- | ---: |
+| No offload | 215.26 ms |
+| Offload group 16, no cache | 349.55 ms |
+| Offload group 32, no cache | 296.51 ms |
+| Offload group 16, cache, DSpark | 248.06 ms |
+| Offload group 32, cache, DSpark | 235.05 ms |
+| Offload group 32, cache, no DSpark | 200.62 ms |
+
+DSPARK acceptance was zero in these tests, so it added overhead without
+shortening decode. The current speed-first recommendation is therefore CPU
+offload group 32 with the device tensor cache and DSpark disabled.
+
+If KV capacity is more important than latency, offload group 16 with the cache
+is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and
+provided more usable KV capacity.

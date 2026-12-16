@@ -17,7 +17,11 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_stream,
 )
-from sglang.srt.utils import MultiprocessingSerializer, is_pin_memory_available
+from sglang.srt.utils import (
+    MultiprocessingSerializer,
+    get_bool_env_var,
+    is_pin_memory_available,
+)
 from sglang.srt.utils.host_shared_memory import (
     HostSharedMemoryManager,
     get_host_shared_memory_manager,
@@ -289,8 +293,8 @@ class OffloaderV2(BaseOffloader):
 
 def _hook_module_forward_for_offloader(index, module, offloaders, prefetch_step):
     def _on_forward_end():
-        offloaders[(index + prefetch_step) % len(offloaders)].start_onload()
         offloaders[index].offload()
+        offloaders[(index + prefetch_step) % len(offloaders)].start_onload()
 
     _hook_module_forward_raw(
         module,
@@ -422,8 +426,16 @@ class _CpuParamOffloader(_BaseParamOffloader):
     def __init__(self, module, param_name):
         super().__init__(module, param_name)
         _move_param_to_cpu(self._param, pin_memory=True)
+        self._cache_device_tensor = get_bool_env_var(
+            "SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS"
+        )
+        self._device_tensor = None
 
     def create_device_tensor(self):
+        if self._cache_device_tensor:
+            if self._device_tensor is None:
+                self._device_tensor = self._param.to("cuda", non_blocking=True)
+            return self._device_tensor
         return self._param.to("cuda", non_blocking=True)
 
 
