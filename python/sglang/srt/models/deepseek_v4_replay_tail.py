@@ -44,6 +44,7 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
     RowBucketGraphRunner,
 )
+from sglang.srt.utils import is_iluvatar
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg_module,
 )
@@ -158,6 +159,7 @@ class DecoderReplayTail:
         if not (
             model.tail_writes_source_kv
             and is_cuda()
+            and not is_iluvatar()
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()

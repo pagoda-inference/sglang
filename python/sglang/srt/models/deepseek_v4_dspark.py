@@ -72,9 +72,30 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.utils import add_prefix, is_npu
 
 logger = logging.getLogger(__name__)
+
+_DSPARK_CKPT_TO_SGLANG_MAPPER = WeightsMapper(
+    orig_to_new_prefix={"mtp.": "stages."},
+    orig_to_new_substr={
+        ".attn\\.": ".self_attn\\.",
+        ".ffn\\.": ".mlp\\.",
+        ".attn.": ".self_attn.",
+        ".ffn.": ".mlp.",
+        ".attn_norm.": ".input_layernorm.",
+        ".ffn_norm.": ".post_attention_layernorm.",
+        ".gate.tid2eid": ".topk.tid2eid",
+        ".gate.bias": ".gate.e_score_correction_bias",
+    },
+    orig_to_new_suffix={
+        ".w1": ".gate_proj",
+        ".w2": ".down_proj",
+        ".w3": ".up_proj",
+        ".scale": ".weight_scale_inv",
+    },
+)
 
 _PAD_NUM_HEADS = 64
 
@@ -112,7 +133,7 @@ class DSparkAttention(MqaAttentionBase):
             quant_config,
             prefix,
             compress_ratio=0,
-            fuse_wqa_wkv=False,
+            fuse_wqa_wkv=True,
             wo_a_fp8=False,
             wo_a_keeps_quant_config=False,
             wo_b_reduce_results=True,
@@ -146,6 +167,9 @@ class DSparkAttention(MqaAttentionBase):
             )
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fuse_wqa_wkv:
+            qkv_a, _ = self.wqkv_a(x)
+            return qkv_a[..., self.q_lora_rank :]
         kv, _ = self.wkv(x)
         return kv
 
@@ -188,7 +212,11 @@ class DSparkAttention(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_a(x)
+        if self.fuse_wqa_wkv:
+            qkv_a, _ = self.wqkv_a(x)
+            q = qkv_a[..., : self.q_lora_rank]
+        else:
+            q, _ = self.wq_a(x)
         q = self.q_norm(q)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
@@ -694,6 +722,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     )
 
     @classmethod
+    def get_hf_to_sglang_mapper(cls, config) -> WeightsMapper:
+        return _DSPARK_CKPT_TO_SGLANG_MAPPER
+
+    @classmethod
     def shared_experts_fusion_disable_reason(
         cls,
         hf_config,
@@ -867,16 +899,27 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
         main_x = self.project_target_hidden(main_hidden)
-        return CommitKvProj.execute(
-            main_x=main_x,
-            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
-            # The FlashMLA writer reads an explicit KV row stride, so views are fine.
-            allow_strided_output=(
-                get_platform().is_blackwell
-                and not is_unified_kv_triton()
-                and not pool.uniform_fp8
-            ),
-        )
+        if all(not stage.self_attn.fuse_wqa_wkv for stage in self.stages):
+            return CommitKvProj.execute(
+                main_x=main_x,
+                wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+                allow_strided_output=(
+                    get_platform().is_blackwell
+                    and not is_unified_kv_triton()
+                    and not pool.uniform_fp8
+                ),
+            )
+
+        kvs = []
+        for stage in self.stages:
+            attn = stage.self_attn
+            if attn.fuse_wqa_wkv:
+                qkv_a, _ = attn.wqkv_a(main_x)
+                kvs.append(qkv_a[..., attn.q_lora_rank :])
+            else:
+                kv, _ = attn.wkv(main_x)
+                kvs.append(kv)
+        return kvs
 
     def store_commit_kv(
         self,

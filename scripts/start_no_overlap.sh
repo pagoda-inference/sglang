@@ -20,6 +20,11 @@ export USE_FLAGGEMS=0
 export SGLANG_PLUGINS=__none__
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
 export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+export PYTHONFAULTHANDLER=${PYTHONFAULTHANDLER:-1}
+export MALLOC_CHECK_=${MALLOC_CHECK_:-3}
+if [ -f "$repo_root/native_backtrace.so" ]; then
+    export LD_PRELOAD="$repo_root/native_backtrace.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
 
 exec python3 -m sglang.launch_server \
     --model-path "$model_path" \
@@ -29,7 +34,7 @@ exec python3 -m sglang.launch_server \
     --moe-data-parallel-size "$moe_dp_size" \
     --trust-remote-code \
     --dtype bfloat16 \
-    --mem-fraction-static 0.85 \
+    --mem-fraction-static 0.80 \
     --cuda-graph-max-bs-decode 2 \
     --disable-cuda-graph \
     --disable-custom-all-reduce \

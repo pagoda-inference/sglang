@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+model_path=${MODEL_PATH:-/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8}
+tp_size=${TP_SIZE:-16}
+ep_size=${EP_SIZE:-8}
+attn_dp_size=${ATTN_DP_SIZE:-16}
+moe_dp_size=${MOE_DP_SIZE:-1}
+port=${PORT:-30000}
+offload_group_size=${OFFLOAD_GROUP_SIZE:-16}
+mem_fraction_static=${MEM_FRACTION_STATIC:-0.93}
+max_running_requests=${MAX_RUNNING_REQUESTS:-2}
+
+kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
+if [ -d "$kernel_shim/sgl_kernel" ]; then
+    export PYTHONPATH="$kernel_shim:$repo_root/python${PYTHONPATH:+:$PYTHONPATH}"
+else
+    export PYTHONPATH="$repo_root/python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}
+export SGLANG_FL_OOT_ENABLED=0
+export USE_FLAGGEMS=0
+export SGLANG_PLUGINS=__none__
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+export SGLANG_OPT_FUSE_WQA_WKV=1
+export SGLANG_ENABLE_JIT_DEEPGEMM=0
+export SGLANG_IS_FLASHINFER_AVAILABLE=false
+
+speculative_args=()
+if [ "${ENABLE_DSPARK:-1}" = "1" ]; then
+    speculative_args+=(
+        --speculative-algorithm DSPARK
+        --speculative-num-draft-tokens 6
+        --speculative-num-steps 1
+    )
+fi
+
+exec python3 -m sglang.launch_server \
+    --model-path "$model_path" \
+    --served-model-name "$model_path" \
+    --tp-size "$tp_size" \
+    --ep-size "$ep_size" \
+    --attention-data-parallel-size "$attn_dp_size" \
+    --moe-data-parallel-size "$moe_dp_size" \
+    --attention-backend dsv4 \
+    --dsv4-attn-backend flashmla \
+    --kv-cache-dtype bfloat16 \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --context-length 100000 \
+    --mem-fraction-static "$mem_fraction_static" \
+    --cuda-graph-max-bs-decode 2 \
+    --disable-cuda-graph \
+    --max-running-requests "$max_running_requests" \
+    --max-prefill-tokens 16384 \
+    --chunked-prefill-size 4096 \
+    --schedule-conservativeness 0.3 \
+    "${speculative_args[@]}" \
+    --enable-dp-lm-head \
+    --offload-mode cpu \
+    --offload-group-size "$offload_group_size" \
+    --offload-num-in-group 1 \
+    --offload-prefetch-step 1 \
+    --host 0.0.0.0 \
+    --port "$port" \
+    --skip-server-warmup
