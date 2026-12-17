@@ -54,7 +54,7 @@ For the fastest measured decode performance, use:
 - Device tensor cache: enabled
 - DSpark: disabled
  - Static memory fraction: `0.90`
-- Maximum context length: `100000`
+ - Maximum context length: `200000`
 - Maximum running requests: `2`
 
 Start the service with:
@@ -146,4 +146,4 @@ provided more usable KV capacity.
 `0.94` left less than 1 GiB of runtime headroom per card and eventually hit a
 CUDA OOM in the DeepSeek V4.1 indexer during sustained prefill. The stable
 deployment uses `0.90`; after initialization it leaves approximately 3.11 GiB
-per card and still supports the configured 100000-token context.
+per card and still supports the configured 200000-token context.

@@ -12,7 +12,7 @@ offload_group_size=${OFFLOAD_GROUP_SIZE:-32}
 offload_prefetch_step=${OFFLOAD_PREFETCH_STEP:-1}
 mem_fraction_static=${MEM_FRACTION_STATIC:-0.90}
 max_running_requests=${MAX_RUNNING_REQUESTS:-2}
-context_length=${CONTEXT_LENGTH:-100000}
+context_length=${CONTEXT_LENGTH:-200000}
 
 kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
 if [ -d "$kernel_shim/sgl_kernel" ]; then
