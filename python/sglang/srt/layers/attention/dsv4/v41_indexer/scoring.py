@@ -326,7 +326,7 @@ def dense_prefill_topk(
 
 
 # Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
-_TORCH_SCORE_BUDGET_BYTES = 512 << 20
+_TORCH_SCORE_BUDGET_BYTES = 128 << 20
 
 
 class RequestScores(msgspec.Struct, frozen=True):
