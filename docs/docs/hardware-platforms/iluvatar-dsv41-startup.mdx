@@ -53,7 +53,7 @@ For the fastest measured decode performance, use:
 - CPU offload group size: `32`
 - Device tensor cache: enabled
 - DSpark: disabled
-- Static memory fraction: `0.94`
+ - Static memory fraction: `0.90`
 - Maximum context length: `100000`
 - Maximum running requests: `2`
 
@@ -116,7 +116,7 @@ MOE_DP_SIZE=1
 PORT=30000
 OFFLOAD_GROUP_SIZE=32
 OFFLOAD_PREFETCH_STEP=1
-MEM_FRACTION_STATIC=0.94
+MEM_FRACTION_STATIC=0.90
 MAX_RUNNING_REQUESTS=2
 ENABLE_DSPARK=0
 ```
@@ -142,3 +142,8 @@ offload group 32 with the device tensor cache and DSpark disabled.
 If KV capacity is more important than latency, offload group 16 with the cache
 is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and
 provided more usable KV capacity.
+
+`0.94` left less than 1 GiB of runtime headroom per card and eventually hit a
+CUDA OOM in the DeepSeek V4.1 indexer during sustained prefill. The stable
+deployment uses `0.90`; after initialization it leaves approximately 3.11 GiB
+per card and still supports the configured 100000-token context.
