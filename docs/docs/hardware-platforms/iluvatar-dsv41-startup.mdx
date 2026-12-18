@@ -180,6 +180,33 @@ mean concurrency `24`; queued requests still completed successfully. The service
 remained healthy after the run. The 100K logs showed `#cached-token: 0`, so the
 shared prefix was not providing measurable prefix-cache reuse in this path.
 
+### Prefix-cache reuse boundary
+
+The missing reuse in the `90%` 100K test is not a radix-cache switch problem.
+The tree is `UnifiedRadixCache` with hybrid SWA enabled, and it inserts long
+prompts successfully. However, DeepSeek-V4.1 only adopts a Full-KV prefix hit
+when the request's non-shared suffix stays within the reusable SWA/C128
+branch window. With `102400` total input and `90%` sharing, the non-shared
+suffix is `10240` tokens, so the match is rejected even though the Full-KV tree
+contains the shared prefix.
+
+Measured boundaries with two sequential requests forced onto the same
+attention-DP rank:
+
+| Shared prefix | Non-shared suffix | Second-request result |
+| ---: | ---: | --- |
+| `32768` | `1024` | Hit `32768`, `1.727 s` |
+| `55296` | `2048` | Hit `55296`, `3.844 s` |
+| `55296` | `4096` | Miss, full prefill |
+| `92160` | `10240` | Miss, full prefill |
+| `100352` | `2048` | Hit `100352`, `4.519 s` |
+
+The measured usable non-shared suffix boundary is therefore `2048` tokens.
+For a cache-hit 100K benchmark, use approximately `98%` prefix sharing:
+`100352` shared tokens plus `2048` question tokens gives `102400` total input.
+The existing `90%` workload remains useful for cold-prefix capacity testing,
+but it should not be interpreted as a prefix-cache-hit workload.
+
 If KV capacity is more important than latency, offload group 16 with the cache
 is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and
 provided more usable KV capacity.
