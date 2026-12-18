@@ -53,17 +53,24 @@ For the fastest measured decode performance, use:
 - CPU offload group size: `32`
 - Device tensor cache: enabled
 - DSpark: disabled
- - Static memory fraction: `0.89`
- - Maximum context length: `200000`
-- Maximum running requests: `2`
+- Static memory fraction: `0.89`
+- Maximum context length: `200000`
+- Maximum running requests per attention-DP rank: `2`
+- Effective global request batch: `32` (`16 attention-DP ranks × 2`)
 
 Start the service with:
 
 ```bash
 docker exec -d sglang-iluvatar-runtime bash -lc \
   'cd /ssd/sglang-ac72-v0523-ilu && \
+   ENABLE_DSPARK=0 \
+   SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1 \
+   OFFLOAD_GROUP_SIZE=32 \
+   MEM_FRACTION_STATIC=0.89 \
+   MAX_RUNNING_REQUESTS=2 \
+   CONTEXT_LENGTH=200000 \
    nohup bash scripts/start_iluvatar_dsv41_dspark_offload.sh \
-   > /ssd/logs/dspark_group32_cached_no_dspark.log 2>&1'
+   > /ssd/logs/dspark_group32_cached_no_dspark_ctx200k_score64_mem089.log 2>&1'
 ```
 
 The startup script defaults to the recommended strategy. DSpark can still be
@@ -79,8 +86,23 @@ Follow logs:
 
 ```bash
 docker exec -it sglang-iluvatar-runtime bash -lc \
-  'tail -f /ssd/logs/dspark_group32_cached_no_dspark.log'
+  'tail -f /ssd/logs/dspark_group32_cached_no_dspark_ctx200k_score64_mem089.log'
 ```
+
+## Current capacity limits
+
+- The stable deployment caps context length at `200000` tokens. Higher context
+  settings were tested previously and hit runtime OOM during long prefill; do
+  not treat the model's nominal maximum as this deployment's usable maximum.
+- With `mem_fraction_static=0.89`, each attention-DP rank has approximately
+  `227328` full-token KV capacity and about `3.59 GiB` of free device memory
+  after startup.
+- `MAX_RUNNING_REQUESTS=2` is a per-rank scheduler limit. With
+  `ATTN_DP_SIZE=16`, the effective global request batch is `32`.
+- A 100K-token request consumes roughly 45% of a rank's full-token pool. A
+  third concurrent 100K request on the same rank queues instead of running, so
+  increasing only `MAX_RUNNING_REQUESTS` does not raise the real 100K batch
+  ceiling.
 
 ## Required environment
 
@@ -123,7 +145,7 @@ ENABLE_DSPARK=0
 
 ## Benchmark summary
 
-The following results use the benchmark script defaults with `INPUT_LEN=4096`,
+The following decode results were measured with `INPUT_LEN=4096`,
 `OUTPUT_LEN=64`, `BATCH=1`, and `NUM_PROMPTS=3`.
 
 | Configuration | Mean TPOT |
@@ -138,6 +160,25 @@ The following results use the benchmark script defaults with `INPUT_LEN=4096`,
 DSPARK acceptance was zero in these tests, so it added overhead without
 shortening decode. The current speed-first recommendation is therefore CPU
 offload group 32 with the device tensor cache and DSpark disabled.
+
+### 100K shared-prefix capacity
+
+The 100K tests used `102400` input tokens, a `90%` shared system prompt, and
+`124` output tokens. The 8-concurrency test used the OpenAI-compatible text
+backend. The 16- and 32-concurrency tests used the native SGLang token-id
+backend to avoid OOM in the benchmark client; the server-side token count and
+concurrency were unchanged.
+
+| Concurrency | Successful | Duration | Input throughput | Mean TTFT | Mean TPOT |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 8/8 | 371.03 s | 2256.47 tok/s | 344.67 s | 212.35 ms |
+| 16 | 16/16 | 530.18 s | 3090.25 tok/s | 503.73 s | 213.14 ms |
+| 32 | 32/32 | 1057.43 s | 3098.83 tok/s | 766.96 s | 213.53 ms |
+
+At 32 concurrent requests, the benchmark observed peak concurrency `32` and
+mean concurrency `24`; queued requests still completed successfully. The service
+remained healthy after the run. The 100K logs showed `#cached-token: 0`, so the
+shared prefix was not providing measurable prefix-cache reuse in this path.
 
 If KV capacity is more important than latency, offload group 16 with the cache
 is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and
