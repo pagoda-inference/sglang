@@ -14,6 +14,7 @@
 """A controller that dispatches requests to multiple data parallel workers."""
 
 import faulthandler
+import hashlib
 import logging
 import multiprocessing as mp
 import signal
@@ -93,6 +94,7 @@ from sglang.utils import TypeBasedDispatcher, get_exception_traceback
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
+PREFIX_HASH_ROUTING_TOKENS = 2048
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,7 @@ class LoadBalanceMethod(Enum):
 
     ROUND_ROBIN = auto()
     FOLLOW_BOOTSTRAP_ROOM = auto()
+    PREFIX_HASH = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
 
@@ -189,6 +192,7 @@ class DataParallelController:
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
+            LoadBalanceMethod.PREFIX_HASH: self.prefix_hash_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
         }
@@ -897,6 +901,45 @@ class DataParallelController:
             f"Cannot route request: all {len(active)} active DP workers "
             "are unavailable."
         )
+
+    def _prefix_hash_signature(self, req: Req) -> bytes:
+        routing_key = getattr(req, "routing_key", None)
+        if routing_key:
+            return str(routing_key).encode("utf-8")
+
+        input_ids = getattr(req, "input_ids", None)
+        if input_ids is None:
+            return b""
+
+        try:
+            tokens = input_ids[:PREFIX_HASH_ROUTING_TOKENS]
+        except TypeError:
+            tokens = list(input_ids)[:PREFIX_HASH_ROUTING_TOKENS]
+
+        if hasattr(tokens, "tolist"):
+            tokens = tokens.tolist()
+
+        try:
+            return b",".join(str(int(token)).encode("ascii") for token in tokens)
+        except (TypeError, ValueError):
+            return b""
+
+    def prefix_hash_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        signature = self._prefix_hash_signature(req)
+        if not signature:
+            self.round_robin_scheduler(req)
+            return
+
+        active = self._active_workers
+        if not active:
+            raise RuntimeError("No active DP workers are available for routing.")
+
+        digest = hashlib.blake2b(signature, digest_size=8).digest()
+        target_rank = active[int.from_bytes(digest, "big") % len(active)]
+        sock_send(self.workers[target_rank], req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):

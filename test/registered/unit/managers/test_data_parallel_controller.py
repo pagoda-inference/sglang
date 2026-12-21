@@ -65,6 +65,7 @@ def _req(
     routed_dp_rank=None,
     bootstrap_room=None,
     input_ids=None,
+    routing_key=None,
     rid="USER",
     time_stats=None,
 ):
@@ -72,6 +73,7 @@ def _req(
     return SimpleNamespace(
         time_stats=time_stats,
         rid=rid,
+        routing_key=routing_key,
         routed_dp_rank=routed_dp_rank,
         bootstrap_room=bootstrap_room,
         input_ids=input_ids or [],
@@ -447,6 +449,66 @@ class TestFollowBootstrapRoomScheduler(CustomTestCase):
         ctl.follow_bootstrap_room_scheduler(_req(routed_dp_rank=3, bootstrap_room=1))
         ctl.workers[3].send_pyobj.assert_called_once()
         ctl.workers[1].send_pyobj.assert_not_called()
+
+
+class TestPrefixHashScheduler(CustomTestCase):
+    def test_same_prefix_routes_to_one_worker(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        shared_prefix = list(range(2048))
+        requests = [
+            _req(input_ids=shared_prefix + [1000 + i] * 2048)
+            for i in range(8)
+        ]
+
+        for req in requests:
+            ctl.prefix_hash_scheduler(req)
+
+        selected = [
+            i for i, worker in enumerate(ctl.workers)
+            if worker.send_pyobj.called
+        ]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(ctl.workers[selected[0]].send_pyobj.call_count, 8)
+
+    def test_routing_key_takes_priority(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.prefix_hash_scheduler(
+            _req(input_ids=[1, 2, 3], routing_key="group-a")
+        )
+        ctl.prefix_hash_scheduler(
+            _req(input_ids=[9, 8, 7], routing_key="group-a")
+        )
+
+        selected = [
+            i for i, worker in enumerate(ctl.workers)
+            if worker.send_pyobj.called
+        ]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(ctl.workers[selected[0]].send_pyobj.call_count, 2)
+
+    def test_empty_signature_falls_back_to_round_robin(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        for _ in range(4):
+            ctl.prefix_hash_scheduler(_req())
+
+        for worker in ctl.workers:
+            worker.send_pyobj.assert_called_once()
+
+    def test_routed_dp_rank_bypasses_prefix_hash(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.prefix_hash_scheduler(_req(input_ids=[1, 2, 3], routed_dp_rank=2))
+        ctl.workers[2].send_pyobj.assert_called_once()
+        self.assertEqual(ctl.round_robin_counter, 0)
+
+    def test_inactive_workers_are_excluded(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.status[1] = False
+        ctl._active_workers = [0, 2, 3]
+        ctl.prefix_hash_scheduler(_req(input_ids=[1, 2, 3]))
+
+        ctl.workers[1].send_pyobj.assert_not_called()
+        selected = [i for i in (0, 2, 3) if ctl.workers[i].send_pyobj.called]
+        self.assertEqual(len(selected), 1)
 
 
 class TestTotalRequestsScheduler(CustomTestCase):

@@ -57,6 +57,8 @@ For the fastest measured decode performance, use:
 - Maximum context length: `200000`
 - Maximum running requests per attention-DP rank: `2`
 - Effective global request batch: `32` (`16 attention-DP ranks × 2`)
+- Attention-DP routing: `prefix_hash`, which maps requests with the same
+  leading 2048 tokens to the same DP rank
 
 Start the service with:
 
@@ -206,6 +208,12 @@ For a cache-hit 100K benchmark, use approximately `98%` prefix sharing:
 `100352` shared tokens plus `2048` question tokens gives `102400` total input.
 The existing `90%` workload remains useful for cold-prefix capacity testing,
 but it should not be interpreted as a prefix-cache-hit workload.
+
+With `prefix_hash` routing, a two-request native token-ID benchmark using
+`100352 + 2048` tokens completed both requests. The first request performed the
+full prefill in about `185.9 s`; the second request hit `100352` device-cached
+tokens and completed in about `6.1 s`. Across the two requests, the benchmark
+reported `100352` cached tokens and a `49.0%` aggregate cache-hit rate.
 
 If KV capacity is more important than latency, offload group 16 with the cache
 is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and

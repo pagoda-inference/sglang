@@ -47,6 +47,7 @@ exec python3 -m sglang.launch_server \
     --tp-size "$tp_size" \
     --ep-size "$ep_size" \
     --attention-data-parallel-size "$attn_dp_size" \
+    --load-balance-method prefix_hash \
     --moe-data-parallel-size "$moe_dp_size" \
     --attention-backend dsv4 \
     --dsv4-attn-backend flashmla \

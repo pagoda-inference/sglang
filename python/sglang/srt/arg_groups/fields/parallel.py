@@ -96,6 +96,7 @@ class Parallel(msgspec.Struct):
                 "auto",
                 "round_robin",
                 "follow_bootstrap_room",
+                "prefix_hash",
                 "total_requests",
                 "total_tokens",
             ],
