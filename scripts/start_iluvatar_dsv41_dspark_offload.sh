@@ -14,6 +14,12 @@ mem_fraction_static=${MEM_FRACTION_STATIC:-0.89}
 max_running_requests=${MAX_RUNNING_REQUESTS:-2}
 context_length=${CONTEXT_LENGTH:-200000}
 enable_decode_cuda_graph=${ENABLE_DECODE_CUDA_GRAPH:-0}
+enable_dp_lm_head=${ENABLE_DP_LM_HEAD:-1}
+mhc_fusion=${MHC_FUSION:-1}
+multi_stream_overlap=${MULTI_STREAM_OVERLAP:-1}
+cuda_graph_bs_list=${CUDA_GRAPH_BS_LIST:-"1 2"}
+cuda_graph_max_bs_decode=${CUDA_GRAPH_MAX_BS_DECODE:-2}
+enable_profile_cuda_graph=${ENABLE_PROFILE_CUDA_GRAPH:-0}
 
 kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
 if [ -d "$kernel_shim/sgl_kernel" ]; then
@@ -32,6 +38,11 @@ export SGLANG_OPT_FUSE_WQA_WKV=1
 export SGLANG_ENABLE_JIT_DEEPGEMM=0
 export SGLANG_IS_FLASHINFER_AVAILABLE=false
 export SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=${SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS:-1}
+export SGLANG_OPT_FUSE_MHC_POST_PRE="$mhc_fusion"
+export SGLANG_OPT_USE_TILELANG_MHC_PRE="$mhc_fusion"
+export SGLANG_OPT_USE_TILELANG_MHC_POST="$mhc_fusion"
+export SGLANG_OPT_USE_MULTI_STREAM_OVERLAP="$multi_stream_overlap"
+export SGLANG_DP_USE_GATHERV=${SGLANG_DP_USE_GATHERV:-1}
 
 speculative_args=()
 if [ "${ENABLE_DSPARK:-0}" = "1" ]; then
@@ -44,13 +55,23 @@ fi
 
 cuda_graph_args=()
 if [ "$enable_decode_cuda_graph" = "1" ]; then
+    export SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH=1
     cuda_graph_args+=(
         --cuda-graph-backend-decode full
-        --cuda-graph-bs-decode 1 2
+        --cuda-graph-bs-decode ${cuda_graph_bs_list}
+        --cuda-graph-max-bs-decode "$cuda_graph_max_bs_decode"
         --disable-prefill-cuda-graph
     )
+    if [ "$enable_profile_cuda_graph" = "1" ]; then
+        cuda_graph_args+=(--enable-profile-cuda-graph)
+    fi
 else
     cuda_graph_args+=(--disable-cuda-graph)
+fi
+
+dp_lm_head_args=()
+if [ "$enable_dp_lm_head" = "1" ]; then
+    dp_lm_head_args+=(--enable-dp-lm-head)
 fi
 
 exec python3 -m sglang.launch_server \
@@ -68,14 +89,13 @@ exec python3 -m sglang.launch_server \
     --dtype bfloat16 \
     --context-length $context_length \
     --mem-fraction-static "$mem_fraction_static" \
-    --cuda-graph-max-bs-decode 2 \
     "${cuda_graph_args[@]}" \
     --max-running-requests "$max_running_requests" \
     --max-prefill-tokens 16384 \
     --chunked-prefill-size 4096 \
     --schedule-conservativeness 0.3 \
     "${speculative_args[@]}" \
-    --enable-dp-lm-head \
+    "${dp_lm_head_args[@]}" \
     --offload-mode cpu \
     --offload-group-size "$offload_group_size" \
     --offload-num-in-group 1 \

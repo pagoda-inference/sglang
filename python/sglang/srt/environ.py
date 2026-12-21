@@ -361,6 +361,13 @@ class Envs:
     SGLANG_ENABLE_RANK_CONSENSUS_CHECKER = EnvBool(False)
 
     # ===================================================================
+    # Hardware platform experiments
+    # ===================================================================
+    # Iluvatar's CUDA graph safety is not validated for all kernels. Keep
+    # capture disabled by default; enable only for controlled experiments.
+    SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH = EnvBool(False)
+
+    # ===================================================================
     # IPC, broadcasters, and ports
     # ===================================================================
     SGLANG_USE_PICKLE_IPC = EnvBool(True)

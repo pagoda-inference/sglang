@@ -3,12 +3,14 @@ set -euo pipefail
 
 mode=${1:?Usage: start_iluvatar_dsv41_p0_matrix.sh A|B|C|D}
 mem_fraction_static=${MEM_FRACTION_STATIC:-0.89}
+p0_log_tag=${P0_LOG_TAG:-}
 
 common_env=(
     ENABLE_DSPARK=0
     MEM_FRACTION_STATIC="$mem_fraction_static"
     MAX_RUNNING_REQUESTS=2
     CONTEXT_LENGTH=200000
+    SGLANG_DP_USE_GATHERV=0
 )
 
 case "$mode" in
@@ -54,7 +56,7 @@ case "$mode" in
 esac
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
-log_path="/ssd/logs/p0_${mode}_decode_graph_ctx200k.log"
+log_path="/ssd/logs/p0_${mode}${p0_log_tag:+_$p0_log_tag}_decode_graph_ctx200k.log"
 
 exec env "${env_settings[@]}" \
     bash "$repo_root/scripts/start_iluvatar_dsv41_dspark_offload.sh" \

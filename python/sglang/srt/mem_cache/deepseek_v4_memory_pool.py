@@ -415,9 +415,7 @@ class DeepSeekV4IluvatarBF16KVPool(DeepSeekV4SingleKVPool):
         if freqs_cis is not None:
             raise ValueError("The Iluvatar BF16 cache receives rotated rows")
         rows = self.kv_buffer[layer_id].view(-1, self.kv_cache_total_dim)
-        valid = (loc >= 0) & (loc < rows.shape[0])
-        if valid.any():
-            rows[loc[valid].long()] = cache_k[valid]
+        rows[loc.long()] = cache_k
 
 
 class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):

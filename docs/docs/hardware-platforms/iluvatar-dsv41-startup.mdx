@@ -147,6 +147,7 @@ MEM_FRACTION_STATIC=0.89
 MAX_RUNNING_REQUESTS=2
 ENABLE_DSPARK=0
 ENABLE_DECODE_CUDA_GRAPH=0
+SGLANG_DP_USE_GATHERV=1
 ```
 
 ## Benchmark summary
@@ -164,47 +165,89 @@ The following decode results were measured with `INPUT_LEN=4096`,
 | Offload group 32, cache, no DSpark | 200.62 ms |
 
 DSPARK acceptance was zero in these tests, so it added overhead without
-shortening decode. The current speed-first recommendation is therefore CPU
-offload group 32 with the device tensor cache, DSpark disabled, and decode
-CUDA graph disabled.
+shortening decode. The current speed-first recommendation is CPU offload group
+32 with the device tensor cache, DSpark disabled, decode CUDA graph disabled,
+and BF16 DP gatherv enabled (`SGLANG_DP_USE_GATHERV=1`).
 
-### Decode CUDA graph PoC
+### DP gatherv optimization
 
-On 2026-12-21, a controlled P0 test ran the same 4K-input, 64-output, batch-1
-workload against four configurations. The startup helper is
-`scripts/start_iluvatar_dsv41_p0_matrix.sh`.
+With attention-DP 16 and the default MAX_LEN gather, a one-request decode step
+is padded to one row per DP rank before entering the routed MoE. Enabling
+`SGLANG_DP_USE_GATHERV=1` changes this layout to the sum of real per-rank rows.
+For a batch-1 request routed to one DP rank, the routed MoE therefore processes
+one row instead of sixteen padded rows.
+
+The following 4K-input, 64-token measurements use CPU offload group 32 unless
+stated otherwise:
+
+| Configuration | Mean TPOT | Result |
+| --- | ---: | --- |
+| Baseline MAX_LEN gather | 205.90 ms | P0 baseline |
+| Shared expert local | 193.60 ms | Repeat measured 192.75 ms |
+| BF16 gatherv | 179.53 ms | Best stable result |
+| BF16 gatherv, repeat | 177.30 ms | Production-like run |
+| BF16 gatherv, batch 4 | 180.03 ms | 12/12 requests succeeded |
+| BF16 gatherv + shared expert local | 180.05 ms | No additional benefit |
+| BF16 gatherv, no CPU offload | 189.59 ms | Offload remains better |
+
+`SGLANG_DP_SHARED_EXPERT_LOCAL=1` is useful without gatherv, but it does not
+further improve the gatherv configuration. Keep it disabled in the current
+recommendation.
+
+The gatherv FP8 wire format is not usable on this image. Enabling
+`SGLANG_ENABLE_DP_GATHER_FP8=1` reaches the Iluvatar `sm71` Triton JIT path, but
+the per-token-group quant kernel fails to build. Keep the gatherv payload in
+BF16. `OFFLOAD_PREFETCH_STEP=2` is also invalid with the current offloader and
+fails during `post_init` with an `IndexError`; retain prefetch step 1.
+
+### Decode CUDA graph status
+
+The latest graph-safe W4A8 MoE path captures successfully, but a real request
+then hangs before decode completes. `py-spy` shows the schedulers blocked in
+`MLPSyncBatchInfo.all_gather`, and later health checks time out.
+
+A capture trace was collected with:
 
 ```bash
-docker exec -d sglang-iluvatar-runtime \
-  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh C
+docker exec -d \
+  -e ENABLE_PROFILE_CUDA_GRAPH=1 \
+  -e SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE=1 \
+  -e SGLANG_TORCH_PROFILER_DIR=/ssd/profiles/p0 \
+  sglang-iluvatar-runtime \
+  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh B
 ```
 
-Mode `D` also requires `MEM_FRACTION_STATIC=0.94` because DSpark loads draft
-weights:
+The trace shows that the full decode graph captures many cross-DP collectives:
+126 `sglang::reg_all_gather_into_tensor` calls, 123
+`sglang::reg_reduce_scatter_tensor` calls, and 240 in-place all-reduces. The
+MoE transport inserts the all-gather/reduce-scatter pair because attention-DP
+is active while `moe-a2a-backend` is `none`.
 
-```bash
-docker exec -e MEM_FRACTION_STATIC=0.94 -d sglang-iluvatar-runtime \
-  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh D
-```
+The following isolation tests all reproduced the same post-capture hang:
 
-| Mode | Configuration | Mean TPOT | Result |
-| --- | --- | ---: | --- |
-| `A` | Offload group 32, no graph | 205.90 ms | Baseline |
-| `B` | No offload, decode graph | 207.70 ms | Graph capture succeeded |
-| `C` | Offload group 32, decode graph | 199.76 ms | Repeat measured 201.10 ms |
-| `D` | Offload group 32, decode graph, DSpark | 231.48 ms | Accept length 1.00 |
+- Attention-DP 2 instead of 16.
+- `ENABLE_DP_LM_HEAD=0`.
+- `MHC_FUSION=0` and `MULTI_STREAM_OVERLAP=0`.
+- CPU offload enabled and disabled.
 
-For graph modes, `/server_info` reported decode graph backend `full` with batch
-sizes `1,2`, and prefill graph backend `disabled`. The graph therefore works,
-but it does not produce a stable TPOT improvement over the no-graph baseline.
-Keep it disabled in the production-like recommendation.
+Attention-DP 1 with TP 16 is not a valid fallback for this architecture because
+the attention group count divides to zero. TP 8 with attention-DP 1 avoids the
+cross-DP gather in theory, but the W4A8 checkpoint cannot fit on eight 32-GB
+cards and OOMs during weight creation.
 
-DSPark requires additional memory for its draft weights. With
-`MEM_FRACTION_STATIC=0.89`, mode `D` failed during startup and reported a
-minimum viable fraction of about `0.913`. Retrying with `0.94` allowed the
-service to start, but DSpark still accepted no extra tokens and increased mean
-TPOT by about 15% versus mode `C`. Do not enable DSpark unless its acceptance
-path is fixed first.
+The installed image also has no DeepEP, Mooncake, NIXL, Mochi, or FlashInfer
+MoE A2A backend, so simply switching `--moe-a2a-backend` away from `none` is
+not currently possible.
+
+The Iluvatar W4A8 GEMM itself is not the blocker: independent TN-to-NN repack,
+real-size capture/replay, and end-to-end MoE numerical checks all pass. The
+remaining work is to remove cross-DP collectives from the captured region or
+implement a graph-safe MoE A2A transport. Until then, keep
+`ENABLE_DECODE_CUDA_GRAPH=0` in production.
+
+DSPark requires additional memory for its draft weights and increased TPOT in
+the controlled matrix. Do not enable DSpark unless its acceptance path is fixed
+first.
 
 ### 100K shared-prefix capacity
 

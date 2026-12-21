@@ -26,6 +26,45 @@ __all__ = [
     "IluvatarCompressedTensorsW4A8Int8DynamicMoE",
 ]
 
+
+def _repack_tn_to_nn_int4(weight: torch.Tensor) -> torch.Tensor:
+    experts, output_channels, packed_input_channels = weight.shape
+    input_channels = packed_input_channels * 2
+    packed_chunks = weight.view(
+        experts, output_channels, input_channels // 32, 16
+    )
+    low = packed_chunks & 0x07
+    low_sign = (packed_chunks >> 3) & 1
+    low = (low - low_sign * 8).clamp(-8, 7)
+    high = (packed_chunks >> 4) & 0x07
+    high_sign = (packed_chunks >> 7) & 1
+    high = (high - high_sign * 8).clamp(-8, 7)
+    logical = torch.cat((low, high), dim=-1)
+    logical = logical.view(experts, output_channels, input_channels)
+    logical = logical.transpose(1, 2).contiguous()
+
+    output_channels = logical.shape[-1]
+    logical = logical.view(
+        experts,
+        input_channels // 32,
+        2,
+        16,
+        output_channels // 32,
+        2,
+        16,
+    )
+    logical = logical.permute(0, 1, 5, 3, 4, 2, 6).contiguous()
+    logical = logical.view(experts, input_channels, output_channels)
+    logical_chunks = logical.view(
+        experts, input_channels, output_channels // 32, 2, 16
+    )
+    low_quant = logical_chunks[..., 0, :]
+    high_quant = logical_chunks[..., 1, :]
+    low_packed = ((low_quant < 0).to(torch.int8) * 8) + (low_quant & 0x07)
+    high_packed = (high_quant << 4) & -16
+    packed = high_packed + low_packed
+    return packed.reshape(experts, input_channels, output_channels // 2).contiguous()
+
 class IluvatarCompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
     def create_weights(
         self,
@@ -260,23 +299,41 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         return 70
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from sglang.srt.environ import envs
+
+        use_nn_graph_layout = envs.SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH.get()
         layer.w13_weight = Parameter(
             layer.w13_weight.data.contiguous(), requires_grad=False
         )
         layer.w2_weight = Parameter(
             layer.w2_weight.data.contiguous(), requires_grad=False
         )
+        if use_nn_graph_layout:
+            layer.w13_weight = Parameter(
+                _repack_tn_to_nn_int4(layer.w13_weight.data),
+                requires_grad=False,
+            )
+            layer.w2_weight = Parameter(
+                _repack_tn_to_nn_int4(layer.w2_weight.data),
+                requires_grad=False,
+            )
+            layer.iluvatar_w4a8_format = "NN"
+        else:
+            layer.iluvatar_w4a8_format = "TN"
+        w13_weight_scale = layer.w13_weight_scale.data.reshape(
+            layer.w13_weight_scale.shape[0], -1
+        ).contiguous()
+        w2_weight_scale = layer.w2_weight_scale.data.reshape(
+            layer.w2_weight_scale.shape[0], -1
+        ).contiguous()
+        if use_nn_graph_layout:
+            w13_weight_scale = w13_weight_scale * 18.0
+            w2_weight_scale = w2_weight_scale * 18.0
         layer.w13_weight_scale = Parameter(
-            layer.w13_weight_scale.data.reshape(
-                layer.w13_weight.shape[0], layer.w13_weight.shape[1]
-            ).contiguous(),
-            requires_grad=False,
+            w13_weight_scale, requires_grad=False
         )
         layer.w2_weight_scale = Parameter(
-            layer.w2_weight_scale.data.reshape(
-                layer.w2_weight.shape[0], layer.w2_weight.shape[1]
-            ).contiguous(),
-            requires_grad=False,
+            w2_weight_scale, requires_grad=False
         )
 
     def create_moe_runner(
@@ -285,6 +342,79 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         self.moe_runner_config = moe_runner_config
         moe_runner_config.layer = layer
         moe_runner_config.runner_backend = None
+
+    def _get_cuda_graph_state(
+        self,
+        layer: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> dict[str, torch.Tensor]:
+        if not hasattr(self, '_cuda_graph_states'):
+            self._cuda_graph_states = {}
+
+        state_key = (
+            id(layer),
+            tuple(hidden_states.shape),
+            tuple(topk_ids.shape),
+            hidden_states.device.index,
+        )
+        state = self._cuda_graph_states.get(state_key)
+        if state is not None:
+            return state
+
+        expanded_rows = topk_ids.numel()
+        expanded_hidden_size = hidden_states.shape[-1]
+        gemm_format = getattr(layer, "iluvatar_w4a8_format", "TN")
+        if gemm_format == "NN":
+            w13_output_size = layer.w13_weight.shape[-1] * 2
+            expert_output_size = layer.w2_weight.shape[-1] * 2
+        else:
+            w13_output_size = layer.w13_weight.shape[1]
+            expert_output_size = layer.w2_weight.shape[1]
+        w13_intermediate_size = w13_output_size // 2
+        device = hidden_states.device
+        state = {
+            'src_to_dst': topk_ids.new_empty((expanded_rows,)),
+            'dst_to_src': topk_ids.new_empty((expanded_rows,)),
+            'expert_sizes': topk_ids.new_empty((layer.w13_weight.shape[0],)),
+            'expanded_hidden': torch.empty(
+                (expanded_rows, expanded_hidden_size),
+                dtype=torch.int8,
+                device=device,
+            ),
+            'input_scales': torch.empty(
+                (expanded_rows,), dtype=torch.float32, device=device
+            ),
+            'intermediate': torch.empty(
+                (expanded_rows, w13_output_size),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            'intermediate_q': torch.empty(
+                (expanded_rows, w13_intermediate_size),
+                dtype=torch.int8,
+                device=device,
+            ),
+            'intermediate_scales': torch.empty(
+                (expanded_rows,), dtype=torch.float32, device=device
+            ),
+            'expert_output': torch.empty(
+                (expanded_rows, expert_output_size),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            'token_rows': torch.empty(
+                (expanded_rows, expert_output_size),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            'output': torch.empty(
+                tuple(hidden_states.shape), dtype=output_dtype, device=device
+            ),
+        }
+        self._cuda_graph_states[state_key] = state
+        return state
 
     def apply_weights(
         self,
@@ -299,6 +429,9 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
             moe_w4a8_group_gemm,
         )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
 
         original_dtype = dispatch_output.hidden_states.dtype
         hidden_states = dispatch_output.hidden_states
@@ -321,38 +454,78 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
         safe_topk_weights = torch.where(
             valid_slots, topk_weights, torch.zeros_like(topk_weights)
         )
-        src_to_dst, dst_to_src, expert_sizes_gpu, _ = moe_compute_token_index(
-            safe_topk_ids,
-            num_experts,
-        )
-        expert_sizes_cpu = expert_sizes_gpu.cpu()
-        expanded_rows = int(expert_sizes_cpu.sum().item())
-        if expanded_rows == 0:
-            return StandardCombineInput(
-                dispatch_output.hidden_states.new_zeros(
-                    dispatch_output.hidden_states.shape
-                )
+        graph_state = None
+        if get_is_capture_mode() and hidden_states.is_cuda:
+            graph_state = self._get_cuda_graph_state(
+                layer, hidden_states, topk_ids, original_dtype
             )
 
-        if layer.w13_weight_scale.shape != layer.w13_weight.shape[:2]:
+        if graph_state is not None:
+            src_to_dst, dst_to_src, expert_sizes_gpu, _ = moe_compute_token_index(
+                safe_topk_ids,
+                num_experts,
+                src_dst=graph_state['src_to_dst'],
+                dst_src=graph_state['dst_to_src'],
+                expert_sizes_gpu=graph_state['expert_sizes'],
+            )
+            expert_sizes = expert_sizes_gpu
+            expanded_rows = topk_ids.numel()
+        else:
+            src_to_dst, dst_to_src, expert_sizes_gpu, _ = moe_compute_token_index(
+                safe_topk_ids,
+                num_experts,
+            )
+            expert_sizes_cpu = expert_sizes_gpu.cpu()
+            expanded_rows = int(expert_sizes_cpu.sum().item())
+            if expanded_rows == 0:
+                return StandardCombineInput(
+                    dispatch_output.hidden_states.new_zeros(
+                        dispatch_output.hidden_states.shape
+                    )
+                )
+            expert_sizes = expert_sizes_cpu
+
+        gemm_format = getattr(layer, "iluvatar_w4a8_format", "TN")
+        gemm_version = 1 if gemm_format == "NN" else 2
+
+        if gemm_format == "NN":
+            w13_input_size = layer.w13_weight.shape[1]
+            w2_input_size = layer.w2_weight.shape[1]
+            w13_scale_output_size = layer.w13_weight.shape[-1] * 2
+            w2_scale_output_size = layer.w2_weight.shape[-1] * 2
+        else:
+            w13_input_size = layer.w13_weight.shape[-1] * 2
+            w2_input_size = layer.w2_weight.shape[-1] * 2
+            w13_scale_output_size = layer.w13_weight.shape[1]
+            w2_scale_output_size = layer.w2_weight.shape[1]
+        if layer.w13_weight_scale.shape[-1] != w13_scale_output_size:
             raise ValueError(
                 "Iluvatar W4A8 w13 scale shape "
                 f"{tuple(layer.w13_weight_scale.shape)} does not match kernel layout"
             )
-        if layer.w2_weight_scale.shape != layer.w2_weight.shape[:2]:
+        if layer.w2_weight_scale.shape[-1] != w2_scale_output_size:
             raise ValueError(
                 "Iluvatar W4A8 w2 scale shape "
                 f"{tuple(layer.w2_weight_scale.shape)} does not match kernel layout"
             )
-        if layer.w13_weight.shape[-1] * 2 != hidden_states.shape[-1]:
+        if w13_input_size != hidden_states.shape[-1]:
             raise ValueError(
                 "Iluvatar W4A8 w13 K dimension does not match hidden_states"
             )
+        expand_kwargs = (
+            {
+                'i8_output': graph_state['expanded_hidden'],
+                'output_scales': graph_state['input_scales'],
+            }
+            if graph_state is not None
+            else {}
+        )
         expanded_hidden, input_scales = moe_expand_input_dynamic_scaled_int8(
             hidden_states,
             dst_to_src,
             expanded_rows,
             topk,
+            **expand_kwargs,
         )
         intermediate = moe_w4a8_group_gemm(
             expanded_hidden,
@@ -360,17 +533,27 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
             input_scales,
             layer.w13_weight_scale,
             torch.bfloat16,
-            expert_sizes_cpu,
-            format="TN",
-            version=2,
+            expert_sizes,
+            format=gemm_format,
+            version=gemm_version,
             group_size=-1,
+            output=graph_state['intermediate'] if graph_state is not None else None,
+            enable_cuda_graph=graph_state is not None,
+        )
+        activation_kwargs = (
+            {
+                'i8_output': graph_state['intermediate_q'],
+                'output_scales': graph_state['intermediate_scales'],
+            }
+            if graph_state is not None
+            else {}
         )
         intermediate_q, intermediate_scales = activation_dynamic_scaled_int8(
             intermediate,
             act_type="swiglu",
             limit=getattr(self.moe_runner_config, "swiglu_limit", None),
         )
-        if layer.w2_weight.shape[-1] * 2 != intermediate_q.shape[-1]:
+        if w2_input_size != intermediate_q.shape[-1]:
             raise ValueError(
                 "Iluvatar W4A8 w2 K dimension does not match intermediate states"
             )
@@ -380,11 +563,25 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
             intermediate_scales,
             layer.w2_weight_scale,
             torch.bfloat16,
-            expert_sizes_cpu,
-            format="TN",
-            version=2,
+            expert_sizes,
+            format=gemm_format,
+            version=gemm_version,
             group_size=-1,
+            output=graph_state['expert_output'] if graph_state is not None else None,
+            enable_cuda_graph=graph_state is not None,
         )
+
+        if graph_state is not None:
+            token_rows = graph_state['token_rows']
+            torch.index_select(expert_output, 0, src_to_dst, out=token_rows)
+            token_rows.masked_fill_((~valid_slots).reshape(-1, 1), 0.0)
+            token_rows = token_rows.view(hidden_states.shape[0], topk, -1)
+            output = moe_output_reduce_sum(
+                token_rows,
+                safe_topk_weights.to(dtype=torch.float32),
+                output=graph_state['output'],
+            )
+            return StandardCombineInput(output)
 
         token_rows = expert_output[src_to_dst.clamp(min=0)]
         token_rows = token_rows.masked_fill(
