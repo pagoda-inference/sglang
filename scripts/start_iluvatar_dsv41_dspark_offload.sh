@@ -13,6 +13,7 @@ offload_prefetch_step=${OFFLOAD_PREFETCH_STEP:-1}
 mem_fraction_static=${MEM_FRACTION_STATIC:-0.89}
 max_running_requests=${MAX_RUNNING_REQUESTS:-2}
 context_length=${CONTEXT_LENGTH:-200000}
+enable_decode_cuda_graph=${ENABLE_DECODE_CUDA_GRAPH:-0}
 
 kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
 if [ -d "$kernel_shim/sgl_kernel" ]; then
@@ -41,6 +42,17 @@ if [ "${ENABLE_DSPARK:-0}" = "1" ]; then
     )
 fi
 
+cuda_graph_args=()
+if [ "$enable_decode_cuda_graph" = "1" ]; then
+    cuda_graph_args+=(
+        --cuda-graph-backend-decode full
+        --cuda-graph-bs-decode 1 2
+        --disable-prefill-cuda-graph
+    )
+else
+    cuda_graph_args+=(--disable-cuda-graph)
+fi
+
 exec python3 -m sglang.launch_server \
     --model-path "$model_path" \
     --served-model-name "$model_path" \
@@ -57,7 +69,7 @@ exec python3 -m sglang.launch_server \
     --context-length $context_length \
     --mem-fraction-static "$mem_fraction_static" \
     --cuda-graph-max-bs-decode 2 \
-    --disable-cuda-graph \
+    "${cuda_graph_args[@]}" \
     --max-running-requests "$max_running_requests" \
     --max-prefill-tokens 16384 \
     --chunked-prefill-size 4096 \

@@ -53,6 +53,7 @@ For the fastest measured decode performance, use:
 - CPU offload group size: `32`
 - Device tensor cache: enabled
 - DSpark: disabled
+- Decode CUDA graph: disabled
 - Static memory fraction: `0.89`
 - Maximum context length: `200000`
 - Maximum running requests per attention-DP rank: `2`
@@ -75,8 +76,10 @@ docker exec -d sglang-iluvatar-runtime bash -lc \
    > /ssd/logs/dspark_group32_cached_no_dspark_ctx200k_score64_mem089.log 2>&1'
 ```
 
-The startup script defaults to the recommended strategy. DSpark can still be
-enabled explicitly with `ENABLE_DSPARK=1` for comparison.
+The startup script defaults to the recommended strategy. Decode CUDA graph can
+be enabled for comparison with `ENABLE_DECODE_CUDA_GRAPH=1`; it captures batch
+sizes `1` and `2` while prefill CUDA graph remains disabled. DSpark can still
+be enabled explicitly with `ENABLE_DSPARK=1` for comparison.
 
 Check health:
 
@@ -143,6 +146,7 @@ OFFLOAD_PREFETCH_STEP=1
 MEM_FRACTION_STATIC=0.89
 MAX_RUNNING_REQUESTS=2
 ENABLE_DSPARK=0
+ENABLE_DECODE_CUDA_GRAPH=0
 ```
 
 ## Benchmark summary
@@ -161,7 +165,46 @@ The following decode results were measured with `INPUT_LEN=4096`,
 
 DSPARK acceptance was zero in these tests, so it added overhead without
 shortening decode. The current speed-first recommendation is therefore CPU
-offload group 32 with the device tensor cache and DSpark disabled.
+offload group 32 with the device tensor cache, DSpark disabled, and decode
+CUDA graph disabled.
+
+### Decode CUDA graph PoC
+
+On 2026-12-21, a controlled P0 test ran the same 4K-input, 64-output, batch-1
+workload against four configurations. The startup helper is
+`scripts/start_iluvatar_dsv41_p0_matrix.sh`.
+
+```bash
+docker exec -d sglang-iluvatar-runtime \
+  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh C
+```
+
+Mode `D` also requires `MEM_FRACTION_STATIC=0.94` because DSpark loads draft
+weights:
+
+```bash
+docker exec -e MEM_FRACTION_STATIC=0.94 -d sglang-iluvatar-runtime \
+  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh D
+```
+
+| Mode | Configuration | Mean TPOT | Result |
+| --- | --- | ---: | --- |
+| `A` | Offload group 32, no graph | 205.90 ms | Baseline |
+| `B` | No offload, decode graph | 207.70 ms | Graph capture succeeded |
+| `C` | Offload group 32, decode graph | 199.76 ms | Repeat measured 201.10 ms |
+| `D` | Offload group 32, decode graph, DSpark | 231.48 ms | Accept length 1.00 |
+
+For graph modes, `/server_info` reported decode graph backend `full` with batch
+sizes `1,2`, and prefill graph backend `disabled`. The graph therefore works,
+but it does not produce a stable TPOT improvement over the no-graph baseline.
+Keep it disabled in the production-like recommendation.
+
+DSPark requires additional memory for its draft weights. With
+`MEM_FRACTION_STATIC=0.89`, mode `D` failed during startup and reported a
+minimum viable fraction of about `0.913`. Retrying with `0.94` allowed the
+service to start, but DSpark still accepted no extra tokens and increased mean
+TPOT by about 15% versus mode `C`. Do not enable DSpark unless its acceptance
+path is fixed first.
 
 ### 100K shared-prefix capacity
 
