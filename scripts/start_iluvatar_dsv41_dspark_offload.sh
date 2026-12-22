@@ -11,8 +11,12 @@ port=${PORT:-30000}
 offload_group_size=${OFFLOAD_GROUP_SIZE:-32}
 offload_prefetch_step=${OFFLOAD_PREFETCH_STEP:-1}
 mem_fraction_static=${MEM_FRACTION_STATIC:-0.89}
-max_running_requests=${MAX_RUNNING_REQUESTS:-2}
+max_running_requests=${MAX_RUNNING_REQUESTS:-32}
 context_length=${CONTEXT_LENGTH:-200000}
+max_total_tokens=${MAX_TOTAL_TOKENS:-}
+load_balance_method=${LOAD_BALANCE_METHOD:-prefix_hash}
+max_prefill_tokens=${MAX_PREFILL_TOKENS:-16384}
+schedule_policy=${SCHEDULE_POLICY:-fcfs}
 chunked_prefill_size=${CHUNKED_PREFILL_SIZE:-4096}
 swa_prefix_tails=${SWA_PREFIX_TAILS:-}
 enable_decode_cuda_graph=${ENABLE_DECODE_CUDA_GRAPH:-0}
@@ -62,6 +66,11 @@ if [ "$disable_overlap_schedule" = "1" ]; then
     overlap_args+=(--disable-overlap-schedule)
 fi
 
+max_total_tokens_args=()
+if [ -n "$max_total_tokens" ]; then
+    max_total_tokens_args+=(--max-total-tokens $max_total_tokens)
+fi
+
 swa_args=()
 if [ -n "$swa_prefix_tails" ]; then
     swa_args+=(--swa-prefix-tails "$swa_prefix_tails")
@@ -94,7 +103,7 @@ exec python3 -m sglang.launch_server \
     --tp-size "$tp_size" \
     --ep-size "$ep_size" \
     --attention-data-parallel-size "$attn_dp_size" \
-    --load-balance-method prefix_hash \
+    --load-balance-method "$load_balance_method" \
     --moe-data-parallel-size "$moe_dp_size" \
     --attention-backend dsv4 \
     --dsv4-attn-backend flashmla \
@@ -102,10 +111,12 @@ exec python3 -m sglang.launch_server \
     --trust-remote-code \
     --dtype bfloat16 \
     --context-length $context_length \
+    ${max_total_tokens_args[@]} \
     --mem-fraction-static "$mem_fraction_static" \
     "${cuda_graph_args[@]}" \
     --max-running-requests "$max_running_requests" \
-    --max-prefill-tokens 16384 \
+    --max-prefill-tokens "$max_prefill_tokens" \
+    --schedule-policy "$schedule_policy" \
     --chunked-prefill-size "$chunked_prefill_size" \
     --schedule-conservativeness 0.3 \
     "${speculative_args[@]}" \

@@ -2,11 +2,12 @@
 title: "Iluvatar DeepSeek-V4.1 Flash W4A8"
 ---
 
-# Iluvatar SGLang DeepSeek-V4.1 Flash W4A8 Startup
+# Iluvatar SGLang DeepSeek-V4.1 Flash W4A8 startup
 
-This page records the current reproducible deployment used for Iluvatar CoreX
-testing. It is intentionally focused on the private test environment and the
-performance-tuned CPU offload configuration.
+This page records the reproducible Iluvatar CoreX deployment for
+`DeepSeek-V4.1-Flash-1017-W4A8`. The current profile is optimized for stable
+global batch 32 with 100K-token prompts rather than for maximum short-prompt
+decode batch.
 
 ## Test machine
 
@@ -33,9 +34,16 @@ ssh root@192.168.4.29 \
 - Base image: `10.150.9.98:80/infra/vllm:iluvatar-501-0.31.0-fbe18ddff5c`
 - Container: `sglang-iluvatar-runtime`
 
-The image already existed on the host. It was not rebuilt, committed, or
-modified. SGLang source, the kernel shim, model files, and logs are mounted
-from `/ssd`, so source updates only require restarting the service.
+The image already existed on the host. It was not rebuilt or pushed as part of
+this deployment. SGLang source, the kernel shim, model files, and logs are
+mounted from `/ssd`; source updates therefore require only a service restart.
+
+The runtime container needs CUDA Python bindings compatible with the CUDA 10.2
+Iluvatar driver. Install `cuda-python==11.8.6` and
+`cuda-bindings==11.8.6`. CUDA 13 bindings fail with
+`CUDA_ERROR_DRIVER_VERSION_IS_INSUFFICIENT`. These packages were installed in
+the current long-running container; bake them into a new image before
+recreating the container.
 
 The container mounts:
 
@@ -49,91 +57,130 @@ The container mounts:
 
 - Local development branch: `ac72-v0523-iluvatar-dsv41`
 - Remote deployment path: `/ssd/sglang-ac72-v0523-ilu`
+- Kernel shim: `/ssd/sgl_kernel-iluvatar-shim`
 - Model: `/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8`
 - Served model name: `/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8`
 
-The remote deployment path is a copied source tree and does not contain `.git`.
-Make changes and commits in the local repository, synchronize the source tree to
-the host, then restart the service.
+The remote deployment path is a copied source tree and does not contain
+`.git`. Make commits in the local repository, synchronize the tree to the host,
+and then restart the service.
 
 ## Recommended startup strategy
 
-For the fastest measured decode performance, use the engineering graph profile:
+Use the engineering profile for the stable 100K-token batch-32 deployment:
 
+- Tensor parallelism: `16`
+- Expert parallelism: `8`
+- Attention data parallelism: `16`
+- MoE data parallelism: `1`
+- Attention-DP routing: `total_tokens`
+- Scheduler policy: `lpm`
+- Maximum global running requests: `32`, or `2` per attention-DP rank
+- Maximum context length: `200000`
+- Maximum total tokens: `220000`
+- Maximum prefill tokens: `8192`
+- Effective chunked prefill size: `512`
 - Decode graph backend: `breakable`
-- Decode graph batch sizes: `1, 2, 4, 8`
+- Decode graph batch sizes: `1, 2`
 - Overlap scheduler: disabled
-- CPU offload: disabled
-- Device tensor cache: disabled
+- CPU layer offload: disabled (`OFFLOAD_GROUP_SIZE=0`)
 - DSpark: disabled
 - BF16 DP gatherv: disabled
+- DP reduce-scatter: enabled
 - Static memory fraction: `0.91`
-- Maximum context length: `200000`
-- Maximum running requests per attention-DP rank: `8`
-- Effective global request batch: `128` (`16 attention-DP ranks × 8`)
-- Attention-DP routing: `prefix_hash`
 
-Start the service with:
+`total_tokens` distributes the 100K requests across all 16 attention-DP ranks.
+It is required for batch 32: `prefix_hash` sends requests with the same prefix
+to one rank and exceeds that rank's KV capacity. `lpm` keeps duplicate-prefix
+requests queued until the first request on each rank has checkpointed its
+prefix. Later requests on the same rank then report cache hits instead of
+performing duplicate full prefills.
+
+Stop an existing server, start the profile, and check health:
 
 ```bash
+ssh root@192.168.4.29
+docker exec sglang-iluvatar-runtime bash -lc \
+  "pkill -f 'python3 -m sglang.launch_server' || true"
 docker exec -d sglang-iluvatar-runtime bash -lc \
-  'cd /ssd/sglang-ac72-v0523-ilu && \
-   bash scripts/start_iluvatar_dsv41_engineering.sh'
-```
-
-The script writes to `/ssd/logs/dsv41_engineering-breakable.log` by default.
-Override `LOG_TAG`, `MEM_FRACTION_STATIC`, `CONTEXT_LENGTH`,
-`MAX_RUNNING_REQUESTS`, or `CUDA_GRAPH_BS_LIST` when needed.
-
-The runtime container must contain CUDA Python bindings compatible with the
-CUDA 10.2 Iluvatar driver. Install `cuda-python==11.8.6` and
-`cuda-bindings==11.8.6`; CUDA 13 bindings fail with
-`CUDA_ERROR_DRIVER_VERSION_IS_INSUFFICIENT`. The original image does not
-contain this package, so bake the wheel into a new image before recreating the
-container. The current long-running container has the package installed at
-runtime, but that change is not persisted in the image.
-
-The previous stability-first profile remains available with CPU offload group
-`32`, device tensor cache enabled, decode graph disabled, overlap enabled, and
-`mem_fraction_static=0.89`. Use it when graph capture is unavailable or when
-maximum allocator conservatism is more important than decode latency.
-
-Check health:
-
-```bash
+  'cd /ssd/sglang-ac72-v0523-ilu && bash scripts/start_iluvatar_dsv41_engineering.sh'
 curl http://192.168.4.29:30000/health
 ```
 
-Follow logs:
+The script writes to `/ssd/logs/dsv41_engineering-breakable.log` by default.
+Override `LOG_PATH`, `LOG_TAG`, `MEM_FRACTION_STATIC`, `MAX_TOTAL_TOKENS`, or
+`MAX_RUNNING_REQUESTS` only after repeating the capacity test. The startup log
+must report:
+
+```text
+max_total_num_tokens=219904, chunked_prefill_size=512,
+max_prefill_tokens=8192, max_running_requests=2, context_len=200000
+```
+
+Follow the service log:
 
 ```bash
 docker exec -it sglang-iluvatar-runtime bash -lc \
-  'tail -f /ssd/logs/dspark_group32_cached_no_dspark_ctx200k_score64_mem089.log'
+  'tail -f /ssd/logs/dsv41_engineering-breakable.log'
 ```
 
-## Current capacity limits
+## Capacity and concurrency
 
-- The stable deployment caps context length at `200000` tokens. Higher context
-  settings were tested previously and hit runtime OOM during long prefill; do
-  not treat the model's nominal maximum as this deployment's usable maximum.
-- With the engineering graph profile (`mem_fraction_static=0.91`, no CPU
-  offload and graph batch sizes `1,2`), startup reports `362240` full-token KV
-  capacity. The high-throughput graph profile captures through batch `8`,
-  leaves less free allocator memory, and measured about `32.5 GiB` in use on
-  each 32-GiB card during a 128-request run.
-- The stability-first profile (`mem_fraction_static=0.89`, CPU offload)
-  reports approximately `227328` full-token KV capacity and about `3.59 GiB`
-  of free device memory per attention-DP rank.
-- `MAX_RUNNING_REQUESTS` is divided across attention-DP ranks. The current
-  engineering default is `128`, or `8` requests per rank.
-- A 100K-token request consumes roughly 45% of a rank's full-token pool. A
-  third concurrent 100K request on the same rank queues instead of running, so
-  increasing only `MAX_RUNNING_REQUESTS` does not raise the real 100K batch
-  ceiling.
+The KV token budget is rank-local. With attention-DP 16, global batch 32 is
+two requests per rank. The effective per-rank capacity is `219904` tokens.
+
+For a 100K-token prompt with 1K output, each request occupies approximately
+`103424` tokens. Two concurrent requests occupy approximately `206848`
+tokens, leaving about `13056` tokens of per-rank headroom. Global batch 32
+therefore does not depend on prefix sharing to fit in memory:
+
+```text
+2 × (102400 prompt + 1024 output) = 206848 tokens
+219904 - 206848 = 13056 token headroom
+```
+
+For a 200K-token prompt with 1K output, one request per rank uses approximately
+`201216` tokens. A second 200K request would exceed `219904`, so the practical
+concurrency ceiling at that input length is approximately 16 global requests.
+
+The 90%-shared-prefix benchmark has a 92,160-token shared system prompt and a
+10,240-token question. After the first request on a rank completes prefill, the
+service reports:
+
+```text
+#cached-token: 94208
+```
+
+Prefix caching lowers prefill work and observed TTFT, but it is not required
+for the two-per-rank KV capacity calculation above.
 
 ## Required environment
 
-The startup script sets:
+`scripts/start_iluvatar_dsv41_engineering.sh` sets these defaults:
+
+```bash
+ENABLE_DSPARK=0
+MEM_FRACTION_STATIC=0.91
+MAX_RUNNING_REQUESTS=32
+CONTEXT_LENGTH=200000
+MAX_TOTAL_TOKENS=220000
+LOAD_BALANCE_METHOD=total_tokens
+SCHEDULE_POLICY=lpm
+MAX_PREFILL_TOKENS=8192
+CHUNKED_PREFILL_SIZE=8192
+SWA_PREFIX_TAILS=1
+SGLANG_DP_USE_GATHERV=0
+SGLANG_DP_USE_REDUCE_SCATTER=1
+ENABLE_DECODE_CUDA_GRAPH=1
+CUDA_GRAPH_DECODE_BACKEND=breakable
+CUDA_GRAPH_BS_LIST="1 2"
+CUDA_GRAPH_MAX_BS_DECODE=2
+DISABLE_OVERLAP_SCHEDULE=1
+OFFLOAD_GROUP_SIZE=0
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+```
+
+The base launch script also sets:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
@@ -145,7 +192,11 @@ SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
 SGLANG_OPT_FUSE_WQA_WKV=1
 SGLANG_ENABLE_JIT_DEEPGEMM=0
 SGLANG_IS_FLASHINFER_AVAILABLE=false
-SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=0
+SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1
+SGLANG_OPT_FUSE_MHC_POST_PRE=1
+SGLANG_OPT_USE_TILELANG_MHC_PRE=1
+SGLANG_OPT_USE_TILELANG_MHC_POST=1
+SGLANG_OPT_USE_MULTI_STREAM_OVERLAP=1
 SGLANG_BCG_TRACE_REPLAY=0
 SGLANG_BCG_SYNC_REPLAY=0
 ```
@@ -156,215 +207,93 @@ The effective Python path is:
 /ssd/sgl_kernel-iluvatar-shim:/ssd/sglang-ac72-v0523-ilu/python:<image PYTHONPATH>
 ```
 
-Useful script overrides include:
+Because `OFFLOAD_GROUP_SIZE=0`, the generic layer offloader is a no-op.
+`SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1` therefore has no effect in this profile;
+it remains in the launch environment for compatibility with the offload script.
 
-```bash
-MODEL_PATH=/ssd/models/DeepSeek-V4.1-Flash-1017-W4A8
-TP_SIZE=16
-EP_SIZE=8
-ATTN_DP_SIZE=16
-MOE_DP_SIZE=1
-PORT=30000
-OFFLOAD_GROUP_SIZE=0
-OFFLOAD_PREFETCH_STEP=1
-MEM_FRACTION_STATIC=0.91
-MAX_RUNNING_REQUESTS=128
-ENABLE_DSPARK=0
-CUDA_GRAPH_DECODE_BACKEND=breakable
-CUDA_GRAPH_BS_LIST="1 2 4 8"
-CUDA_GRAPH_MAX_BS_DECODE=8
-DISABLE_OVERLAP_SCHEDULE=1
-ENABLE_DECODE_CUDA_GRAPH=1
-SGLANG_DP_USE_GATHERV=0
-```
+`SGLANG_DP_USE_GATHERV=1` improves one-request decode but is not stable at
+batch 4 and above with this DP-MoE path; it has caused watchdog hangs. Keep
+gatherv disabled for the batch-32 profile.
 
-## Benchmark summary
+## Benchmark results
 
-The following decode results were measured with `INPUT_LEN=4096`,
-`OUTPUT_LEN=64`, `BATCH=1`, and `NUM_PROMPTS=3`.
+All 100K benchmarks use one 90%-shared-prefix group, `102400` total input
+tokens, and 32 requests. The 64-token and 1024-token output runs used
+`--flush-cache`, no warmup requests, and maximum concurrency 32.
 
-| Configuration | Mean TPOT |
-| --- | ---: |
-| Stability-first offload, no graph | 200.62 ms |
-| Full decode graph | Hangs after first request |
-| Breakable graph, overlap enabled, replay sync | 60.31 ms |
-| Breakable graph, overlap disabled | 59.48 ms |
-| Engineering script, graph bs `1,2`, batch `1` | 62.03 ms |
-| Engineering script, graph bs `1,2`, batch `2` | 78.99 ms |
-| Engineering script, graph bs `1,2`, batch `4` | 77.11 ms |
+| Configuration | Output | Successful | Duration | Input throughput | Mean TTFT | Mean TPOT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fcfs` + `SWA_PREFIX_TAILS=1` | 64 | 32/32 | 894.62 s | 3745.13 tok/s | 600.58 s | 1301.78 ms |
+| `lpm` + `SWA_PREFIX_TAILS=1` | 64 | 32/32 | 462.41 s | 7245.63 tok/s | 420.06 s | 288.84 ms |
+| `lpm` + `SWA_PREFIX_TAILS=1` | 1024 | 32/32 | 606.88 s | 5520.85 tok/s | 435.86 s | 91.69 ms |
 
-The engineering script reduces 4K/64 single-request decode latency from about
-`200.62 ms` to `62.03 ms`, a `3.2×` improvement. Batch `2` and batch `4`
-complete successfully with the captured bs `1,2` graphs. DSpark acceptance was
-zero in the earlier matrix, so it remains disabled.
-
-A 4K/1024 regression completed all three requests with mean TPOT `63.46 ms`,
-output throughput `15.61 tok/s`, and mean TTFT `644.12 ms`. The previous
-stability-first profile measured `187.07 ms` TPOT and `5.27 tok/s` on the same
-4K/1024 workload, so the graph profile is approximately `2.95×` faster.
-
-### High-throughput graph profile
-
-The following matrix uses 16 distinct 4K shared-prefix groups routed by
-`prefix_hash`, 256 output tokens, and exactly one benchmark request per
-concurrent slot. This fills all 16 attention-DP ranks instead of queuing all
-requests on one rank.
-
-| Graph batch sizes | Global batch | Median ITL | Mean TPOT | Peak output throughput |
-| --- | ---: | ---: | ---: | ---: |
-| `1,2` | 16 | 80.62 ms | 105.93 ms | 208 tok/s |
-| `1,2` | 32 | 80.85 ms | 95.43 ms | 312 tok/s |
-| `1,2,4` | 64 | 97.38 ms | 117.54 ms | 523 tok/s |
-| `1,2,4,8` | 128 | 116.15 ms | 146.80 ms | 856 tok/s |
-
-Mean TPOT includes the initial prefill waves; median ITL is the better
-steady-state decode indicator. During the 128-request run, `ixsmi` reported
-roughly 60-70% GPU utilization at 1600 MHz and about `32.5 GiB` memory in use
-per 32-GiB card.
-
-Batch size 16 is not deployable on this 32-GiB card configuration. Lowering
-`mem_fraction_static` to 0.88 or 0.89 fails while sizing the DSV4 SWA/full KV
-pools. Setting `SWA_PREFIX_TAILS=0` and keeping 0.91 reaches graph capture but
-fails with a 20-MiB CUDA OOM. Batch 8 is therefore the measured stable
-engineering ceiling.
-
-DSV4's paged prefix cache does not cache the final 4K page tail: even when the
-actual prompt is exactly 4096 tokens, the service reports `#cached-token:
-3840` and recomputes 256 tokens for each new request. This is why the shared
-prefix benchmark still has significant TTFT and prefill interference.
-
-### DP gatherv optimization
-
-With attention-DP 16 and the default MAX_LEN gather, a one-request decode step
-is padded to one row per DP rank before entering the routed MoE. Enabling
-`SGLANG_DP_USE_GATHERV=1` changes this layout to the sum of real per-rank rows.
-For a batch-1 request routed to one DP rank, the routed MoE therefore processes
-one row instead of sixteen padded rows.
-
-The following 4K-input, 64-token measurements use CPU offload group 32 unless
-stated otherwise:
-
-| Configuration | Mean TPOT | Result |
-| --- | ---: | --- |
-| Baseline MAX_LEN gather | 205.90 ms | P0 baseline |
-| Shared expert local | 193.60 ms | Repeat measured 192.75 ms |
-| BF16 gatherv | 179.53 ms | Best stable result |
-| BF16 gatherv, repeat | 177.30 ms | Production-like run |
-| BF16 gatherv, batch 4 | 180.03 ms | 12/12 requests succeeded |
-| BF16 gatherv + shared expert local | 180.05 ms | No additional benefit |
-| BF16 gatherv, no CPU offload | 189.59 ms | Offload remains better |
-
-`SGLANG_DP_SHARED_EXPERT_LOCAL=1` is useful without gatherv, but it does not
-further improve the gatherv configuration. Keep it disabled in the current
-recommendation.
-
-The gatherv FP8 wire format is not usable on this image. Enabling
-`SGLANG_ENABLE_DP_GATHER_FP8=1` reaches the Iluvatar `sm71` Triton JIT path, but
-the per-token-group quant kernel fails to build. Keep the gatherv payload in
-BF16. `OFFLOAD_PREFETCH_STEP=2` is also invalid with the current offloader and
-fails during `post_init` with an `IndexError`; retain prefetch step 1.
-
-### Decode CUDA graph status
-
-The **full** decode graph backend still captures successfully but hangs after
-the first real request. `py-spy` shows schedulers blocked in
-`MLPSyncBatchInfo.all_gather`, and health checks time out. A capture trace
-showed many cross-DP collectives in the captured region: 126 registered
-all-gathers, 123 registered reduce-scatters, and 240 in-place all-reduces.
-
-The **breakable** decode graph backend is the working path. It captures decode
-batch sizes `1` and `2`, replays them successfully, and completes real 4K
-requests. Two requirements were found during isolation:
-
-- Install CUDA 11.8 bindings, not CUDA 13 bindings, because the Iluvatar driver
-  reports CUDA 10.2.
-- Disable the overlap scheduler. With overlap enabled, asynchronous breakable
-  replay hangs after the first request. `SGLANG_BCG_SYNC_REPLAY=1` is a stable
-  workaround but is slightly slower than disabling overlap.
-
-The Iluvatar W4A8 GEMM is graph-capable only in NN layout. The graph-enabled
-profile repacks W4A8 MoE weights from TN to NN and uses ixformer graph mode.
-Forcing TN layout with graph mode fails immediately with:
+Additional 100K/1K metrics:
 
 ```text
-moe_w4a8_group_gemm cuda graph path only supports NN format
+Output token throughput: 53.99 tok/s
+Total token throughput:   5574.85 tok/s
+Peak output throughput:   244.00 tok/s
+Median TPOT:              84.92 ms
+P99 TPOT:                 117.97 ms
+Mean ITL:                 131.90 ms
+Median ITL:               84.28 ms
+Mean concurrency:         27.93
+Peak concurrency:         32
 ```
 
-NN layout with graph runner disabled still completes a 4K request, so the
-failure is specific to asynchronous full-graph replay and overlap scheduling,
-not the NN eager kernel.
+The service returned HTTP 200 after the run. The server logs showed decode CUDA
+graph replay active with one or two running requests per attention-DP rank.
+The long mean TTFT comes from cold 100K prefill and the 3.35M-token aggregate
+input, not from the decode graph path.
 
-The installed image has no DeepEP, Mooncake, NIXL, Mochi, or FlashInfer MoE A2A
-backend, so `--moe-a2a-backend` cannot remove the transport from the captured
-region. Attention-DP 1 with TP 16 is invalid for this architecture, and TP 8
-cannot hold the W4A8 checkpoint on 32-GB cards.
+### Example benchmark
 
-Use `scripts/start_iluvatar_dsv41_engineering.sh` for the graph profile. Keep
-the stability-first offload profile when graph capture or the CUDA 11.8
-bindings dependency is unavailable.
+The following command matches the final 100K/1K test. `sglang.bench_serving`
+is deprecated in this branch, but it is the exact entry point used for the
+measured result:
 
-DSPark requires additional memory for its draft weights and increased TPOT in
-the controlled matrix. Do not enable DSpark unless its acceptance path is fixed
-first.
+```bash
+docker exec -it sglang-iluvatar-runtime bash -lc '
+export PYTHONPATH=/ssd/sgl_kernel-iluvatar-shim:/ssd/sglang-ac72-v0523-ilu/python
+python3 -m sglang.bench_serving \
+  --backend sglang-oai \
+  --host 127.0.0.1 \
+  --port 30000 \
+  --model /ssd/models/DeepSeek-V4.1-Flash-1017-W4A8 \
+  --tokenizer /ssd/models/DeepSeek-V4.1-Flash-1017-W4A8 \
+  --served-model-name /ssd/models/DeepSeek-V4.1-Flash-1017-W4A8 \
+  --dataset-name generated-shared-prefix \
+  --random-range-ratio 1.0 \
+  --request-rate inf \
+  --gsp-num-groups 1 \
+  --gsp-prompts-per-group 32 \
+  --gsp-system-prompt-len 92160 \
+  --gsp-question-len 10240 \
+  --gsp-output-len 1024 \
+  --max-concurrency 32 \
+  --warmup-requests 0 \
+  --num-prompts 32 \
+  --flush-cache
+'
+```
 
-### 100K shared-prefix capacity
+## Capacity expansion options
 
-The 100K tests used `102400` input tokens, a `90%` shared system prompt, and
-`124` output tokens. The 8-concurrency test used the OpenAI-compatible text
-backend. The 16- and 32-concurrency tests used the native SGLang token-id
-backend to avoid OOM in the benchmark client; the server-side token count and
-concurrency were unchanged.
-
-| Concurrency | Successful | Duration | Input throughput | Mean TTFT | Mean TPOT |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 8/8 | 371.03 s | 2256.47 tok/s | 344.67 s | 212.35 ms |
-| 16 | 16/16 | 530.18 s | 3090.25 tok/s | 503.73 s | 213.14 ms |
-| 32 | 32/32 | 1057.43 s | 3098.83 tok/s | 766.96 s | 213.53 ms |
-
-At 32 concurrent requests, the benchmark observed peak concurrency `32` and
-mean concurrency `24`; queued requests still completed successfully. The service
-remained healthy after the run. The 100K logs showed `#cached-token: 0`, so the
-shared prefix was not providing measurable prefix-cache reuse in this path.
-
-### Prefix-cache reuse boundary
-
-The missing reuse in the `90%` 100K test is not a radix-cache switch problem.
-The tree is `UnifiedRadixCache` with hybrid SWA enabled, and it inserts long
-prompts successfully. However, DeepSeek-V4.1 only adopts a Full-KV prefix hit
-when the request's non-shared suffix stays within the reusable SWA/C128
-branch window. With `102400` total input and `90%` sharing, the non-shared
-suffix is `10240` tokens, so the match is rejected even though the Full-KV tree
-contains the shared prefix.
-
-Measured boundaries with two sequential requests forced onto the same
-attention-DP rank:
-
-| Shared prefix | Non-shared suffix | Second-request result |
-| ---: | ---: | --- |
-| `32768` | `1024` | Hit `32768`, `1.727 s` |
-| `55296` | `2048` | Hit `55296`, `3.844 s` |
-| `55296` | `4096` | Miss, full prefill |
-| `92160` | `10240` | Miss, full prefill |
-| `100352` | `2048` | Hit `100352`, `4.519 s` |
-
-The measured usable non-shared suffix boundary is therefore `2048` tokens.
-For a cache-hit 100K benchmark, use approximately `98%` prefix sharing:
-`100352` shared tokens plus `2048` question tokens gives `102400` total input.
-The existing `90%` workload remains useful for cold-prefix capacity testing,
-but it should not be interpreted as a prefix-cache-hit workload.
-
-With `prefix_hash` routing, a two-request native token-ID benchmark using
-`100352 + 2048` tokens completed both requests. The first request performed the
-full prefill in about `185.9 s`; the second request hit `100352` device-cached
-tokens and completed in about `6.1 s`. Across the two requests, the benchmark
-reported `100352` cached tokens and a `49.0%` aggregate cache-hit rate.
-
-If KV capacity is more important than latency, offload group 16 with the cache
-is the fallback; it measured approximately 248 ms TPOT with DSpark enabled and
-provided more usable KV capacity.
-
-`0.94` left less than 1 GiB of runtime headroom per card and eventually hit a
-CUDA OOM in the DeepSeek V4.1 indexer during sustained prefill. The stable
-deployment uses `0.89` and a 64 MiB torch indexer score-chunk budget. It leaves
-approximately 3.59 GiB per card, provides about 227328 KV tokens, and completed
-five sequential 16K-token requests without an allocator OOM.
+- **Current profile:** attention-DP 16 with two requests per rank supports
+  global batch 32 for 100K/1K without relying on prefix-cache reuse.
+- **Native FP8 KV cache:** the current Iluvatar sparse-MLA path uses a BF16 KV
+  pool. A native e4m3 pool and kernel path would approximately halve KV memory,
+  but it requires Iluvatar kernel and pool changes plus accuracy tests; it is
+  not enabled by changing `--kv-cache-dtype` on this build.
+- **More hardware:** increasing attention-DP beyond 16 requires more cards.
+  This is the only direct way to raise two-per-rank 200K concurrency.
+- **PD disaggregation:** prefill/decode separation improves scheduling and can
+  remove prefill interference when additional prefill or decode capacity is
+  available. It does not reduce active KV memory on the same 16 cards.
+- **HiCache:** host-tier cache helps evicted or finished prefixes, but active
+  requests still require their resident device KV. It is not a batch-32 active
+  capacity solution.
+- **HiSparse:** the DSV4.1 argument validator explicitly rejects
+  `--enable-hisparse`. Do not use it for this model on the current branch.
+- **DSpark:** keep it disabled. Earlier tests showed low acceptance, higher
+  TPOT, and additional draft memory.
