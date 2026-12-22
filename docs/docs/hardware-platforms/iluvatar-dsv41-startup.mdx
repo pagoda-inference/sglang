@@ -16,6 +16,16 @@ performance-tuned CPU offload configuration.
 - Deployment mode: Docker container, not a Kubernetes Pod
 - SSH access: `ssh root@192.168.4.29`
 
+Monitor the cards with:
+
+```bash
+ssh root@192.168.4.29 \
+  'LD_LIBRARY_PATH=/usr/local/corex-5.0.0/lib64 \
+   /usr/local/corex-5.0.0/bin/ixsmi \
+   --query-gpu=index,utilization.gpu,memory.used,memory.total,clocks.sm \
+   --format=csv,noheader,nounits'
+```
+
 ## Runtime image
 
 - Image: `dsv41-pd-prefill:20261117-cancel-supply-fix`
@@ -48,38 +58,45 @@ the host, then restart the service.
 
 ## Recommended startup strategy
 
-For the fastest measured decode performance, use:
+For the fastest measured decode performance, use the engineering graph profile:
 
-- CPU offload group size: `32`
-- Device tensor cache: enabled
+- Decode graph backend: `breakable`
+- Decode graph batch sizes: `1, 2, 4, 8`
+- Overlap scheduler: disabled
+- CPU offload: disabled
+- Device tensor cache: disabled
 - DSpark: disabled
-- Decode CUDA graph: disabled
-- Static memory fraction: `0.89`
+- BF16 DP gatherv: disabled
+- Static memory fraction: `0.91`
 - Maximum context length: `200000`
-- Maximum running requests per attention-DP rank: `2`
-- Effective global request batch: `32` (`16 attention-DP ranks × 2`)
-- Attention-DP routing: `prefix_hash`, which maps requests with the same
-  leading 2048 tokens to the same DP rank
+- Maximum running requests per attention-DP rank: `8`
+- Effective global request batch: `128` (`16 attention-DP ranks × 8`)
+- Attention-DP routing: `prefix_hash`
 
 Start the service with:
 
 ```bash
 docker exec -d sglang-iluvatar-runtime bash -lc \
   'cd /ssd/sglang-ac72-v0523-ilu && \
-   ENABLE_DSPARK=0 \
-   SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1 \
-   OFFLOAD_GROUP_SIZE=32 \
-   MEM_FRACTION_STATIC=0.89 \
-   MAX_RUNNING_REQUESTS=2 \
-   CONTEXT_LENGTH=200000 \
-   nohup bash scripts/start_iluvatar_dsv41_dspark_offload.sh \
-   > /ssd/logs/dspark_group32_cached_no_dspark_ctx200k_score64_mem089.log 2>&1'
+   bash scripts/start_iluvatar_dsv41_engineering.sh'
 ```
 
-The startup script defaults to the recommended strategy. Decode CUDA graph can
-be enabled for comparison with `ENABLE_DECODE_CUDA_GRAPH=1`; it captures batch
-sizes `1` and `2` while prefill CUDA graph remains disabled. DSpark can still
-be enabled explicitly with `ENABLE_DSPARK=1` for comparison.
+The script writes to `/ssd/logs/dsv41_engineering-breakable.log` by default.
+Override `LOG_TAG`, `MEM_FRACTION_STATIC`, `CONTEXT_LENGTH`,
+`MAX_RUNNING_REQUESTS`, or `CUDA_GRAPH_BS_LIST` when needed.
+
+The runtime container must contain CUDA Python bindings compatible with the
+CUDA 10.2 Iluvatar driver. Install `cuda-python==11.8.6` and
+`cuda-bindings==11.8.6`; CUDA 13 bindings fail with
+`CUDA_ERROR_DRIVER_VERSION_IS_INSUFFICIENT`. The original image does not
+contain this package, so bake the wheel into a new image before recreating the
+container. The current long-running container has the package installed at
+runtime, but that change is not persisted in the image.
+
+The previous stability-first profile remains available with CPU offload group
+`32`, device tensor cache enabled, decode graph disabled, overlap enabled, and
+`mem_fraction_static=0.89`. Use it when graph capture is unavailable or when
+maximum allocator conservatism is more important than decode latency.
 
 Check health:
 
@@ -99,11 +116,16 @@ docker exec -it sglang-iluvatar-runtime bash -lc \
 - The stable deployment caps context length at `200000` tokens. Higher context
   settings were tested previously and hit runtime OOM during long prefill; do
   not treat the model's nominal maximum as this deployment's usable maximum.
-- With `mem_fraction_static=0.89`, each attention-DP rank has approximately
-  `227328` full-token KV capacity and about `3.59 GiB` of free device memory
-  after startup.
-- `MAX_RUNNING_REQUESTS=2` is a per-rank scheduler limit. With
-  `ATTN_DP_SIZE=16`, the effective global request batch is `32`.
+- With the engineering graph profile (`mem_fraction_static=0.91`, no CPU
+  offload and graph batch sizes `1,2`), startup reports `362240` full-token KV
+  capacity. The high-throughput graph profile captures through batch `8`,
+  leaves less free allocator memory, and measured about `32.5 GiB` in use on
+  each 32-GiB card during a 128-request run.
+- The stability-first profile (`mem_fraction_static=0.89`, CPU offload)
+  reports approximately `227328` full-token KV capacity and about `3.59 GiB`
+  of free device memory per attention-DP rank.
+- `MAX_RUNNING_REQUESTS` is divided across attention-DP ranks. The current
+  engineering default is `128`, or `8` requests per rank.
 - A 100K-token request consumes roughly 45% of a rank's full-token pool. A
   third concurrent 100K request on the same rank queues instead of running, so
   increasing only `MAX_RUNNING_REQUESTS` does not raise the real 100K batch
@@ -123,7 +145,9 @@ SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
 SGLANG_OPT_FUSE_WQA_WKV=1
 SGLANG_ENABLE_JIT_DEEPGEMM=0
 SGLANG_IS_FLASHINFER_AVAILABLE=false
-SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=1
+SGLANG_OFFLOAD_CACHE_DEVICE_TENSORS=0
+SGLANG_BCG_TRACE_REPLAY=0
+SGLANG_BCG_SYNC_REPLAY=0
 ```
 
 The effective Python path is:
@@ -141,13 +165,17 @@ EP_SIZE=8
 ATTN_DP_SIZE=16
 MOE_DP_SIZE=1
 PORT=30000
-OFFLOAD_GROUP_SIZE=32
+OFFLOAD_GROUP_SIZE=0
 OFFLOAD_PREFETCH_STEP=1
-MEM_FRACTION_STATIC=0.89
-MAX_RUNNING_REQUESTS=2
+MEM_FRACTION_STATIC=0.91
+MAX_RUNNING_REQUESTS=128
 ENABLE_DSPARK=0
-ENABLE_DECODE_CUDA_GRAPH=0
-SGLANG_DP_USE_GATHERV=1
+CUDA_GRAPH_DECODE_BACKEND=breakable
+CUDA_GRAPH_BS_LIST="1 2 4 8"
+CUDA_GRAPH_MAX_BS_DECODE=8
+DISABLE_OVERLAP_SCHEDULE=1
+ENABLE_DECODE_CUDA_GRAPH=1
+SGLANG_DP_USE_GATHERV=0
 ```
 
 ## Benchmark summary
@@ -157,17 +185,53 @@ The following decode results were measured with `INPUT_LEN=4096`,
 
 | Configuration | Mean TPOT |
 | --- | ---: |
-| No offload | 215.26 ms |
-| Offload group 16, no cache | 349.55 ms |
-| Offload group 32, no cache | 296.51 ms |
-| Offload group 16, cache, DSpark | 248.06 ms |
-| Offload group 32, cache, DSpark | 235.05 ms |
-| Offload group 32, cache, no DSpark | 200.62 ms |
+| Stability-first offload, no graph | 200.62 ms |
+| Full decode graph | Hangs after first request |
+| Breakable graph, overlap enabled, replay sync | 60.31 ms |
+| Breakable graph, overlap disabled | 59.48 ms |
+| Engineering script, graph bs `1,2`, batch `1` | 62.03 ms |
+| Engineering script, graph bs `1,2`, batch `2` | 78.99 ms |
+| Engineering script, graph bs `1,2`, batch `4` | 77.11 ms |
 
-DSPARK acceptance was zero in these tests, so it added overhead without
-shortening decode. The current speed-first recommendation is CPU offload group
-32 with the device tensor cache, DSpark disabled, decode CUDA graph disabled,
-and BF16 DP gatherv enabled (`SGLANG_DP_USE_GATHERV=1`).
+The engineering script reduces 4K/64 single-request decode latency from about
+`200.62 ms` to `62.03 ms`, a `3.2×` improvement. Batch `2` and batch `4`
+complete successfully with the captured bs `1,2` graphs. DSpark acceptance was
+zero in the earlier matrix, so it remains disabled.
+
+A 4K/1024 regression completed all three requests with mean TPOT `63.46 ms`,
+output throughput `15.61 tok/s`, and mean TTFT `644.12 ms`. The previous
+stability-first profile measured `187.07 ms` TPOT and `5.27 tok/s` on the same
+4K/1024 workload, so the graph profile is approximately `2.95×` faster.
+
+### High-throughput graph profile
+
+The following matrix uses 16 distinct 4K shared-prefix groups routed by
+`prefix_hash`, 256 output tokens, and exactly one benchmark request per
+concurrent slot. This fills all 16 attention-DP ranks instead of queuing all
+requests on one rank.
+
+| Graph batch sizes | Global batch | Median ITL | Mean TPOT | Peak output throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `1,2` | 16 | 80.62 ms | 105.93 ms | 208 tok/s |
+| `1,2` | 32 | 80.85 ms | 95.43 ms | 312 tok/s |
+| `1,2,4` | 64 | 97.38 ms | 117.54 ms | 523 tok/s |
+| `1,2,4,8` | 128 | 116.15 ms | 146.80 ms | 856 tok/s |
+
+Mean TPOT includes the initial prefill waves; median ITL is the better
+steady-state decode indicator. During the 128-request run, `ixsmi` reported
+roughly 60-70% GPU utilization at 1600 MHz and about `32.5 GiB` memory in use
+per 32-GiB card.
+
+Batch size 16 is not deployable on this 32-GiB card configuration. Lowering
+`mem_fraction_static` to 0.88 or 0.89 fails while sizing the DSV4 SWA/full KV
+pools. Setting `SWA_PREFIX_TAILS=0` and keeping 0.91 reaches graph capture but
+fails with a 20-MiB CUDA OOM. Batch 8 is therefore the measured stable
+engineering ceiling.
+
+DSV4's paged prefix cache does not cache the final 4K page tail: even when the
+actual prompt is exactly 4096 tokens, the service reports `#cached-token:
+3840` and recomputes 256 tokens for each new request. This is why the shared
+prefix benchmark still has significant TTFT and prefill interference.
 
 ### DP gatherv optimization
 
@@ -202,48 +266,42 @@ fails during `post_init` with an `IndexError`; retain prefetch step 1.
 
 ### Decode CUDA graph status
 
-The latest graph-safe W4A8 MoE path captures successfully, but a real request
-then hangs before decode completes. `py-spy` shows the schedulers blocked in
-`MLPSyncBatchInfo.all_gather`, and later health checks time out.
+The **full** decode graph backend still captures successfully but hangs after
+the first real request. `py-spy` shows schedulers blocked in
+`MLPSyncBatchInfo.all_gather`, and health checks time out. A capture trace
+showed many cross-DP collectives in the captured region: 126 registered
+all-gathers, 123 registered reduce-scatters, and 240 in-place all-reduces.
 
-A capture trace was collected with:
+The **breakable** decode graph backend is the working path. It captures decode
+batch sizes `1` and `2`, replays them successfully, and completes real 4K
+requests. Two requirements were found during isolation:
 
-```bash
-docker exec -d \
-  -e ENABLE_PROFILE_CUDA_GRAPH=1 \
-  -e SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE=1 \
-  -e SGLANG_TORCH_PROFILER_DIR=/ssd/profiles/p0 \
-  sglang-iluvatar-runtime \
-  bash /ssd/sglang-ac72-v0523-ilu/scripts/start_iluvatar_dsv41_p0_matrix.sh B
+- Install CUDA 11.8 bindings, not CUDA 13 bindings, because the Iluvatar driver
+  reports CUDA 10.2.
+- Disable the overlap scheduler. With overlap enabled, asynchronous breakable
+  replay hangs after the first request. `SGLANG_BCG_SYNC_REPLAY=1` is a stable
+  workaround but is slightly slower than disabling overlap.
+
+The Iluvatar W4A8 GEMM is graph-capable only in NN layout. The graph-enabled
+profile repacks W4A8 MoE weights from TN to NN and uses ixformer graph mode.
+Forcing TN layout with graph mode fails immediately with:
+
+```text
+moe_w4a8_group_gemm cuda graph path only supports NN format
 ```
 
-The trace shows that the full decode graph captures many cross-DP collectives:
-126 `sglang::reg_all_gather_into_tensor` calls, 123
-`sglang::reg_reduce_scatter_tensor` calls, and 240 in-place all-reduces. The
-MoE transport inserts the all-gather/reduce-scatter pair because attention-DP
-is active while `moe-a2a-backend` is `none`.
+NN layout with graph runner disabled still completes a 4K request, so the
+failure is specific to asynchronous full-graph replay and overlap scheduling,
+not the NN eager kernel.
 
-The following isolation tests all reproduced the same post-capture hang:
+The installed image has no DeepEP, Mooncake, NIXL, Mochi, or FlashInfer MoE A2A
+backend, so `--moe-a2a-backend` cannot remove the transport from the captured
+region. Attention-DP 1 with TP 16 is invalid for this architecture, and TP 8
+cannot hold the W4A8 checkpoint on 32-GB cards.
 
-- Attention-DP 2 instead of 16.
-- `ENABLE_DP_LM_HEAD=0`.
-- `MHC_FUSION=0` and `MULTI_STREAM_OVERLAP=0`.
-- CPU offload enabled and disabled.
-
-Attention-DP 1 with TP 16 is not a valid fallback for this architecture because
-the attention group count divides to zero. TP 8 with attention-DP 1 avoids the
-cross-DP gather in theory, but the W4A8 checkpoint cannot fit on eight 32-GB
-cards and OOMs during weight creation.
-
-The installed image also has no DeepEP, Mooncake, NIXL, Mochi, or FlashInfer
-MoE A2A backend, so simply switching `--moe-a2a-backend` away from `none` is
-not currently possible.
-
-The Iluvatar W4A8 GEMM itself is not the blocker: independent TN-to-NN repack,
-real-size capture/replay, and end-to-end MoE numerical checks all pass. The
-remaining work is to remove cross-DP collectives from the captured region or
-implement a graph-safe MoE A2A transport. Until then, keep
-`ENABLE_DECODE_CUDA_GRAPH=0` in production.
+Use `scripts/start_iluvatar_dsv41_engineering.sh` for the graph profile. Keep
+the stability-first offload profile when graph capture or the CUDA 11.8
+bindings dependency is unavailable.
 
 DSPark requires additional memory for its draft weights and increased TPOT in
 the controlled matrix. Do not enable DSpark unless its acceptance path is fixed

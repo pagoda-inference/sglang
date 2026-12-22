@@ -301,7 +301,10 @@ class IluvatarCompressedTensorsW4A8Int8DynamicMoE(CompressedTensorsMoEScheme):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.environ import envs
 
-        use_nn_graph_layout = envs.SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH.get()
+        use_nn_graph_layout = (
+            envs.SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH.get()
+            and envs.SGLANG_ILUVATAR_W4A8_NN_LAYOUT.get()
+        )
         layer.w13_weight = Parameter(
             layer.w13_weight.data.contiguous(), requires_grad=False
         )

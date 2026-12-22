@@ -366,6 +366,7 @@ class Envs:
     # Iluvatar's CUDA graph safety is not validated for all kernels. Keep
     # capture disabled by default; enable only for controlled experiments.
     SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH = EnvBool(False)
+    SGLANG_ILUVATAR_W4A8_NN_LAYOUT = EnvBool(True)
 
     # ===================================================================
     # IPC, broadcasters, and ports

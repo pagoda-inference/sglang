@@ -23,6 +23,8 @@ buffers to keep break-point tensors at stable addresses.
 """
 
 import functools
+import logging
+import os
 import threading
 import warnings
 from contextvars import ContextVar
@@ -38,7 +40,9 @@ except ImportError:
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
-from sglang.srt.utils import get_device_module, is_hip, is_xpu
+from sglang.srt.utils import get_device_module, get_bool_env_var, is_hip, is_xpu
+
+_logger = logging.getLogger(__name__)
 
 _is_xpu = is_xpu()
 
@@ -328,15 +332,64 @@ class BreakableCUDAGraph:
         self._segments: list[Any] = []
         self._break_fns: list[Callable[[], Any]] = []
         self._deduped_cuda_graph = deduped_cuda_graph
+        self._replay_count = 0
+        self._trace_replays = get_bool_env_var("SGLANG_BCG_TRACE_REPLAY")
+        self._trace_limit = int(os.getenv("SGLANG_BCG_TRACE_REPLAY_MAX", "1"))
+        self._sync_replays = get_bool_env_var("SGLANG_BCG_SYNC_REPLAY")
 
     def replay(self) -> None:
         stream = get_device_module().current_stream()
+        trace_this_replay = (
+            self._trace_replays and self._replay_count < self._trace_limit
+        )
+        device = get_device_module().current_device()
+        if trace_this_replay:
+            _logger.warning(
+                "BCG replay start device=%d replay=%d segments=%d breaks=%d",
+                device,
+                self._replay_count,
+                len(self._segments),
+                len(self._break_fns),
+            )
+        self._replay_count += 1
         token = _current_stream_var.set(stream)
         try:
             for i, seg in enumerate(self._segments):
+                if trace_this_replay:
+                    _logger.warning(
+                        "BCG replay device=%d replay=%d before segment=%d",
+                        device,
+                        self._replay_count - 1,
+                        i,
+                    )
                 seg.replay()
+                if self._sync_replays:
+                    stream.synchronize()
+                if trace_this_replay:
+                    _logger.warning(
+                        "BCG replay device=%d replay=%d after segment=%d",
+                        device,
+                        self._replay_count - 1,
+                        i,
+                    )
                 if i < len(self._break_fns):
+                    if trace_this_replay:
+                        _logger.warning(
+                            "BCG replay device=%d replay=%d before break=%d",
+                            device,
+                            self._replay_count - 1,
+                            i,
+                        )
                     self._break_fns[i]()
+                    if self._sync_replays:
+                        stream.synchronize()
+                    if trace_this_replay:
+                        _logger.warning(
+                            "BCG replay device=%d replay=%d after break=%d",
+                            device,
+                            self._replay_count - 1,
+                            i,
+                        )
         finally:
             _current_stream_var.reset(token)
 

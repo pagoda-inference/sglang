@@ -13,13 +13,17 @@ offload_prefetch_step=${OFFLOAD_PREFETCH_STEP:-1}
 mem_fraction_static=${MEM_FRACTION_STATIC:-0.89}
 max_running_requests=${MAX_RUNNING_REQUESTS:-2}
 context_length=${CONTEXT_LENGTH:-200000}
+chunked_prefill_size=${CHUNKED_PREFILL_SIZE:-4096}
+swa_prefix_tails=${SWA_PREFIX_TAILS:-}
 enable_decode_cuda_graph=${ENABLE_DECODE_CUDA_GRAPH:-0}
+cuda_graph_decode_backend=${CUDA_GRAPH_DECODE_BACKEND:-full}
 enable_dp_lm_head=${ENABLE_DP_LM_HEAD:-1}
 mhc_fusion=${MHC_FUSION:-1}
 multi_stream_overlap=${MULTI_STREAM_OVERLAP:-1}
 cuda_graph_bs_list=${CUDA_GRAPH_BS_LIST:-"1 2"}
 cuda_graph_max_bs_decode=${CUDA_GRAPH_MAX_BS_DECODE:-2}
 enable_profile_cuda_graph=${ENABLE_PROFILE_CUDA_GRAPH:-0}
+disable_overlap_schedule=${DISABLE_OVERLAP_SCHEDULE:-0}
 
 kernel_shim=${SGL_KERNEL_SHIM_PATH:-/ssd/sgl_kernel-iluvatar-shim}
 if [ -d "$kernel_shim/sgl_kernel" ]; then
@@ -33,7 +37,7 @@ export SGLANG_FL_OOT_ENABLED=0
 export USE_FLAGGEMS=0
 export SGLANG_PLUGINS=__none__
 export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
-export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=${SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT:-shared}
 export SGLANG_OPT_FUSE_WQA_WKV=1
 export SGLANG_ENABLE_JIT_DEEPGEMM=0
 export SGLANG_IS_FLASHINFER_AVAILABLE=false
@@ -53,11 +57,21 @@ if [ "${ENABLE_DSPARK:-0}" = "1" ]; then
     )
 fi
 
+overlap_args=()
+if [ "$disable_overlap_schedule" = "1" ]; then
+    overlap_args+=(--disable-overlap-schedule)
+fi
+
+swa_args=()
+if [ -n "$swa_prefix_tails" ]; then
+    swa_args+=(--swa-prefix-tails "$swa_prefix_tails")
+fi
+
 cuda_graph_args=()
 if [ "$enable_decode_cuda_graph" = "1" ]; then
     export SGLANG_ILUVATAR_ENABLE_CUDA_GRAPH=1
     cuda_graph_args+=(
-        --cuda-graph-backend-decode full
+        --cuda-graph-backend-decode "$cuda_graph_decode_backend"
         --cuda-graph-bs-decode ${cuda_graph_bs_list}
         --cuda-graph-max-bs-decode "$cuda_graph_max_bs_decode"
         --disable-prefill-cuda-graph
@@ -92,9 +106,11 @@ exec python3 -m sglang.launch_server \
     "${cuda_graph_args[@]}" \
     --max-running-requests "$max_running_requests" \
     --max-prefill-tokens 16384 \
-    --chunked-prefill-size 4096 \
+    --chunked-prefill-size "$chunked_prefill_size" \
     --schedule-conservativeness 0.3 \
     "${speculative_args[@]}" \
+    "${overlap_args[@]}" \
+    "${swa_args[@]}" \
     "${dp_lm_head_args[@]}" \
     --offload-mode cpu \
     --offload-group-size "$offload_group_size" \

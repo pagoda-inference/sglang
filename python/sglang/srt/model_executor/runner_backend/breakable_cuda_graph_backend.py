@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import dataclasses
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -48,6 +49,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+_LOGITS_OUTPUT_ROW_FIELDS = (
+    "next_token_logits",
+    "hidden_states",
+    "last_hidden_states",
+    "full_logits",
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -193,6 +201,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
         """A same-structure buffer as ``output`` but with ``size`` leading rows."""
         if output is None:
             return None
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        if isinstance(output, LogitsProcessorOutput):
+            return dataclasses.replace(
+                output,
+                **{
+                    name: self._alloc_full_buffer(getattr(output, name), size)
+                    for name in _LOGITS_OUTPUT_ROW_FIELDS
+                },
+            )
         if torch.is_tensor(output):
             return output.new_empty((size, *output.shape[1:]))
         if isinstance(output, PPProxyTensors):
@@ -211,6 +229,16 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
     def _slice_output(self, output: Any, num_tokens: int) -> Any:
         if output is None:
             return None
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        if isinstance(output, LogitsProcessorOutput):
+            return dataclasses.replace(
+                output,
+                **{
+                    name: self._slice_output(getattr(output, name), num_tokens)
+                    for name in _LOGITS_OUTPUT_ROW_FIELDS
+                },
+            )
         if torch.is_tensor(output):
             return output[:num_tokens]
         if isinstance(output, PPProxyTensors):
@@ -231,6 +259,21 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
                 "BCG output structure changed between capture sizes: "
                 f"{type(output)} vs {type(output_buffer)}"
             )
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        if isinstance(output, LogitsProcessorOutput):
+            if not isinstance(output_buffer, LogitsProcessorOutput):
+                raise TypeError(
+                    "BCG output buffer must be LogitsProcessorOutput when the "
+                    f"output is LogitsProcessorOutput, got {type(output_buffer)}"
+                )
+            for name in _LOGITS_OUTPUT_ROW_FIELDS:
+                self._copy_output_to_buffer(
+                    getattr(output, name),
+                    getattr(output_buffer, name),
+                    num_tokens,
+                )
+            return
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
             output_buffer[:num_tokens].copy_(output[:num_tokens])
             return
