@@ -60,7 +60,12 @@ _is_xpu = is_xpu()
 _flashinfer_layernorm_available = False
 _flashinfer_rmsnorm_quant_available = False
 
-if _is_cuda or _is_xpu or _is_musa:
+if _is_iluvatar:
+    from ixformer.inference.functions import (
+        fused_add_rms_norm as _iluvatar_fused_add_rms_norm,
+    )
+    from ixformer.inference.functions import rms_norm as _iluvatar_rms_norm
+elif _is_cuda or _is_xpu or _is_musa:
     if _is_flashinfer_available:
         try:
             import flashinfer.norm
@@ -525,7 +530,7 @@ class RMSNorm(BaseFusedOp):
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if _is_iluvatar:
-            return self.forward_native(x, residual, post_residual_addition)
+            return self.forward_iluvatar(x, residual, post_residual_addition)
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -633,6 +638,78 @@ class RMSNorm(BaseFusedOp):
                 result = x, residual
         else:
             result = rmsnorm(x, self.weight.data, self.variance_epsilon)
+
+        if needs_reshape:
+            if residual is not None:
+                return result[0].reshape(original_shape), result[1].reshape(
+                    residual_shape
+                )
+            return result.reshape(original_shape)
+        return result
+
+    def forward_iluvatar(
+        self,
+        x: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        post_residual_addition: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            not x.is_cuda
+            or x.numel() == 0
+            or self.variance_size_override is not None
+            or self.cast_x_before_out_mul
+            or self.fp32_residual
+            or self.override_orig_dtype is not None
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or self.weight.data.dtype != x.dtype
+            or is_batch_invariant_mode_enabled()
+        ):
+            return self.forward_native(x, residual, post_residual_addition)
+        if residual is not None and (
+            residual.shape != x.shape
+            or residual.dtype != x.dtype
+            or (
+                post_residual_addition is not None
+                and (
+                    post_residual_addition.shape != residual.shape
+                    or post_residual_addition.dtype != residual.dtype
+                )
+            )
+        ):
+            return self.forward_native(x, residual, post_residual_addition)
+
+        original_shape = x.shape
+        residual_shape = residual.shape if residual is not None else original_shape
+        needs_reshape = x.dim() != 2
+        if needs_reshape:
+            x = x.contiguous().reshape(-1, original_shape[-1])
+            if residual is not None:
+                residual = residual.contiguous().reshape(-1, residual_shape[-1])
+        elif not x.is_contiguous():
+            x = x.contiguous()
+
+        if residual is None:
+            _iluvatar_rms_norm(
+                input=x,
+                weight=self.weight.data,
+                eps=self.variance_epsilon,
+                output=x,
+            )
+            result = x
+        else:
+            if not residual.is_contiguous():
+                residual = residual.contiguous()
+            if post_residual_addition is not None:
+                residual = residual + post_residual_addition
+            _iluvatar_fused_add_rms_norm(
+                input=x,
+                weight=self.weight.data,
+                eps=self.variance_epsilon,
+                residual=residual,
+                output=x,
+                residual_output=residual,
+            )
+            result = x, residual
 
         if needs_reshape:
             if residual is not None:

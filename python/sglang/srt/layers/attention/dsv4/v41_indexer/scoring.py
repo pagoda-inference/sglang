@@ -388,16 +388,39 @@ def prefill_requests(
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
+
+    index_k_all = None
+    if inputs.k_slots.numel() > 0:
+        index_k_all = pool.get_low_ratio_index_k_dequant(
+            inputs.layer_id, inputs.k_slots
+        )
+
+    row_counts = inputs.rows_per_request
+    use_row_slices = row_counts is not None and sum(row_counts) == pos.numel()
+    if use_row_slices:
+        request_rows = zip(inputs.req_pool_indices.tolist(), row_counts)
+    else:
+        request_rows = ((r, None) for r in torch.unique_consecutive(req).tolist())
+
+    row_start = 0
+    for r, row_count in request_rows:
+        if use_row_slices:
+            if row_count == 0:
+                continue
+            row_end = row_start + row_count
+            tok = torch.arange(row_start, row_end, device=pos.device)
+            lens = compress_lens[row_start:row_end]
+            row_start = row_end
+        else:
+            tok = (req == r).nonzero().squeeze(1)
+            lens = compress_lens[tok]
         lc = int(lens.max().item())
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
         slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
-        # Dequantize only this request's visible K rows; the table is pool-sized.
-        index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
+        assert index_k_all is not None
+        index_k = index_k_all[k_starts[r] : k_starts[r] + lc]
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
         # Pad K once per request; padded positions never enter selection.
         if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import (
     FrozenSet,
     List,
@@ -48,6 +49,21 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+
+
+@lru_cache(maxsize=8)
+def _iluvatar_fp4_dequant_lookup_tables(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+
+    values = DSV4_DEQUANT_FP4_TABLE.to(device)
+    byte_codes = torch.arange(256, device=device)
+    byte_values = torch.stack(
+        [values[byte_codes & 0x0F], values[(byte_codes >> 4) & 0x0F]], dim=1
+    )
+    exponent_values = torch.pow(2.0, byte_codes.float() - 127)
+    return byte_values, exponent_values
 
 
 def get_dsv4_indexer_bytes_per_token(index_head_dim: int, use_fp4_indexer: bool) -> int:
@@ -823,18 +839,22 @@ class DeepSeekV4IndexerPool(KVCache):
             4, device=buf.device
         )
         u = buf[page, payload_cols].view(torch.uint8)  # [n, 64]
-        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
-        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
-            1
-        )  # [n, 128]
-        exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
         if is_iluvatar():
-            # CoreX's IXRTC compiler currently rejects the vectorized exp2 kernel.
-            scale_blocks = torch.pow(2.0, exps.float() - 127)
+            byte_values, exponent_values = _iluvatar_fp4_dequant_lookup_tables(
+                buf.device
+            )
+            vals = byte_values[u.long()].flatten(1)  # [n, 128]
+            exps = buf[page, scale_cols].to(torch.int32)  # [n, 4]
+            scale_blocks = exponent_values[exps]
             scales = scale_blocks.unsqueeze(-1).expand(-1, -1, 32).reshape(
                 exps.shape[0], -1
             )
         else:
+            codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
+            vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
+                1
+            )  # [n, 128]
+            exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
             scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
         return (vals * scales).to(torch.bfloat16)
 
