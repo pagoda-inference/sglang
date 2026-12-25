@@ -124,6 +124,27 @@ docker exec -it sglang-iluvatar-runtime bash -lc \
   'tail -f /ssd/logs/dsv41_engineering-breakable.log'
 ```
 
+### Attention-DP routing trade-off
+
+`LOAD_BALANCE_METHOD=total_tokens` is the default for the engineering profile.
+It assigns requests by current token load across the 16 attention-DP ranks.
+For 100K/1K requests, global batch 32 becomes approximately two requests per
+rank, which fits the rank-local KV budget and keeps the decode graph at batch
+sizes one and two. Its drawback is that the radix cache is also rank-local: a
+shared prefix is not resident on every rank, so the first request on each rank
+still performs a full prefill.
+
+`LOAD_BALANCE_METHOD=prefix_hash` routes requests with the same prefix to the
+same attention-DP rank. This maximizes local prefix-cache reuse and can lower
+warm single-request TTFT, but one hot prefix concentrates all requests on one
+rank. With a 100K/1K request size, only about two requests fit that rank's
+219,904-token KV budget; the rest queue behind them. This improves cache hits
+but degrades TPOT, wall time, and aggregate throughput at batch 32.
+
+Use `total_tokens` for stable batch throughput. Consider `prefix_hash` only
+for low-concurrency workloads where the same prefix is repeatedly warm and the
+rank-local KV budget is not exceeded.
+
 ## Capacity and concurrency
 
 The KV token budget is rank-local. With attention-DP 16, global batch 32 is
@@ -251,9 +272,30 @@ graph replay active with one or two running requests per attention-DP rank.
 The long mean TTFT comes from cold 100K prefill and the 3.35M-token aggregate
 input, not from the decode graph path.
 
+### 2026-12-25 routing A/B
+
+All runs below use one 90%-shared-prefix group, approximately 102K input tokens,
+and 1024 output tokens. The batch-32 runs use 32 requests with maximum client
+concurrency 32. The `total_tokens` batch-32 run used one warmup request and did
+not flush the cache; the cold single-request run used `--flush-cache`.
+
+| Routing | Requests | Cache state | Duration | Mean TTFT | Mean TPOT | P95 TPOT | Output throughput |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `total_tokens` | 1 | warm | 61.33 s | 887.21 ms | 59.02 ms | 59.02 ms | 16.70 tok/s |
+| `total_tokens` | 1 | cold | 168.86 s | 109.15 s | 58.31 ms | 58.31 ms | 6.06 tok/s |
+| `total_tokens` | 32 | rank-local warm | 566.72 s | 411.44 s | 82.17 ms | 110.95 ms | 57.82 tok/s |
+| `prefix_hash` | 32 | concentrated warm | 1852.70 s | 996.68 s | 113.49 ms | 170.87 ms | 17.69 tok/s |
+
+Compared with `prefix_hash`, `total_tokens` improved batch-32 output throughput
+by about 3.27x and mean TPOT by about 1.38x. The remaining high TTFT is
+expected: `total_tokens` spreads the 32 requests over 16 ranks, but only the
+second request on each rank can reuse that rank's local prefix cache. The
+server log showed approximately half of the batch-32 requests reporting about
+91,904 cached tokens, so aggregate token-level cache reuse was roughly 45%.
+
 ### Example benchmark
 
-The following command matches the final 100K/1K test. `sglang.bench_serving`
+The following command matches the cold 100K/1K batch-32 test. `sglang.bench_serving`
 is deprecated in this branch, but it is the exact entry point used for the
 measured result:
 
