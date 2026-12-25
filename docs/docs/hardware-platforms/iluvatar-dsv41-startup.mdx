@@ -154,6 +154,11 @@ service reports:
 Prefix caching lowers prefill work and observed TTFT, but it is not required
 for the two-per-rank KV capacity calculation above.
 
+In the 100K/1K, 90%-shared-prefix, single-concurrency A/B test, `prefix_hash`
+measured 121.69 ms mean TPOT. Restoring `total_tokens` measured 57.97 ms mean
+TPOT and 948 ms TTFT after the shared prefix was warmed. `total_tokens`
+therefore remains the default routing policy.
+
 ## Required environment
 
 `scripts/start_iluvatar_dsv41_engineering.sh` sets these defaults:
@@ -164,7 +169,7 @@ MEM_FRACTION_STATIC=0.91
 MAX_RUNNING_REQUESTS=32
 CONTEXT_LENGTH=200000
 MAX_TOTAL_TOKENS=220000
-LOAD_BALANCE_METHOD=prefix_hash
+LOAD_BALANCE_METHOD=total_tokens
 SCHEDULE_POLICY=lpm
 MAX_PREFILL_TOKENS=8192
 CHUNKED_PREFILL_SIZE=16384
