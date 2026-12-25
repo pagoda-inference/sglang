@@ -65,7 +65,43 @@ The remote deployment path is a copied source tree and does not contain
 `.git`. Make commits in the local repository, synchronize the tree to the host,
 and then restart the service.
 
-## Recommended startup strategy
+## Startup from a new terminal
+
+The current profile uses `scripts/start_iluvatar_dsv41_engineering.sh`.
+Older Iluvatar startup scripts are intentionally removed.
+
+1. From the repository root, synchronize the current source tree to the host:
+
+   ```bash
+   rsync -a --delete --exclude .git ./ root@192.168.4.29:/ssd/sglang-ac72-v0523-ilu/
+   ```
+
+2. Start the service in the remote container:
+
+   ```bash
+   ssh root@192.168.4.29 \
+     "docker exec -d sglang-iluvatar-runtime bash -lc \
+      'cd /ssd/sglang-ac72-v0523-ilu && bash scripts/start_iluvatar_dsv41_engineering.sh'"
+   ```
+
+3. Check the service:
+
+   ```bash
+   curl http://192.168.4.29:30000/health
+   ```
+
+4. Follow the startup log:
+
+   ```bash
+   ssh root@192.168.4.29 \
+     "docker exec -it sglang-iluvatar-runtime bash -lc \
+      'tail -f /ssd/logs/dsv41_engineering-breakable.log'"
+   ```
+
+If the remote deployment tree is already current, skip the synchronization step
+and start directly from step 2.
+
+## Current performance profile
 
 Use the engineering profile for the stable 100K-token batch-32 deployment:
 
@@ -96,32 +132,13 @@ requests queued until the first request on each rank has checkpointed its
 prefix. Later requests on the same rank then report cache hits instead of
 performing duplicate full prefills.
 
-Stop an existing server, start the profile, and check health:
-
-```bash
-ssh root@192.168.4.29
-docker exec sglang-iluvatar-runtime bash -lc \
-  "pkill -f 'python3 -m sglang.launch_server' || true"
-docker exec -d sglang-iluvatar-runtime bash -lc \
-  'cd /ssd/sglang-ac72-v0523-ilu && bash scripts/start_iluvatar_dsv41_engineering.sh'
-curl http://192.168.4.29:30000/health
-```
-
 The script writes to `/ssd/logs/dsv41_engineering-breakable.log` by default.
-Override `LOG_PATH`, `LOG_TAG`, `MEM_FRACTION_STATIC`, `MAX_TOTAL_TOKENS`, or
-`MAX_RUNNING_REQUESTS` only after repeating the capacity test. The startup log
-must report:
+Only `LOG_PATH` and `SGL_KERNEL_SHIM_PATH` are supported as overrides. The
+startup log must report:
 
 ```text
 max_total_num_tokens=219904, chunked_prefill_size=512,
 max_prefill_tokens=8192, max_running_requests=2, context_len=200000
-```
-
-Follow the service log:
-
-```bash
-docker exec -it sglang-iluvatar-runtime bash -lc \
-  'tail -f /ssd/logs/dsv41_engineering-breakable.log'
 ```
 
 ### Attention-DP routing trade-off
@@ -182,7 +199,8 @@ therefore remains the default routing policy.
 
 ## Required environment
 
-`scripts/start_iluvatar_dsv41_engineering.sh` sets these defaults:
+`scripts/start_iluvatar_dsv41_engineering.sh` is self-contained and sets these
+defaults. `LOG_PATH` is the only supported override.
 
 ```bash
 ENABLE_DSPARK=0
@@ -206,7 +224,7 @@ OFFLOAD_GROUP_SIZE=0
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
-The base launch script also sets:
+The script also sets:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
